@@ -11,6 +11,8 @@ public sealed class LokiMonitor(ProfileState state, AuditorOptions options, Audi
         };
         var client = loki is not null && http is not null ? new LokiClient(http, loki.Source) : null;
         var nextPrune = DateTimeOffset.MinValue;
+        ProfileLease? pollerLease = null;
+        HistoryPoller? poller = null;
         while (!stoppingToken.IsCancellationRequested)
         {
             if (DateTimeOffset.UtcNow >= nextPrune)
@@ -29,22 +31,20 @@ public sealed class LokiMonitor(ProfileState state, AuditorOptions options, Audi
                 else if (!loki.Matches(lease.Profile)) state.PublishLoki(lease, "notMatched", "Настроенный поток Loki не относится к выбранному хосту/порту.");
                 else
                 {
+                    if (poller is null || pollerLease != lease)
+                    {
+                        poller = new HistoryPoller(client, store, loki.HistoryKey(lease.Profile), lease.Profile.Database, HistoryWindow.Default,
+                            () => (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100, rules);
+                        pollerLease = lease;
+                    }
                     using var ct = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lease.Cancelled);
-                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct.Token);
-                    budget.CancelAfter(TimeSpan.FromSeconds(25));
                     try
                     {
-                        var poller = new HistoryPoller(client, store, loki.HistoryKey(lease.Profile), lease.Profile.Database, HistoryWindow.Default,
-                            () => (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100, rules);
-                        var result = await poller.RunOnceAsync(budget.Token);
-                        state.PublishLoki(lease, result.Status, result.Detail);
+                        var result = await poller.RunOnceAsync(ct.Token, TimeSpan.FromSeconds(25));
+                        state.PublishLoki(lease, result.Status, result.Detail, result.ReadSucceeded);
                         if (result.CatchingUp) delay = TimeSpan.FromMilliseconds(250);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-                    catch (OperationCanceledException) when (budget.IsCancellationRequested)
-                    {
-                        state.PublishLoki(lease, "incomplete", "Превышено время на чтение окна Loki.");
-                    }
                 }
             }
             await Task.Delay(delay, stoppingToken);

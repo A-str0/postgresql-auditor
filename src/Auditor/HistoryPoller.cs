@@ -1,36 +1,59 @@
 namespace Auditor;
 
-public sealed record HistoryWindow(long MaxSpanNs, long OverlapNs, long DelayNs, long InitialLookbackNs, int Limit, int MaxQueries)
+public sealed record HistoryWindow(long MaxSpanNs, long OverlapNs, long DelayNs, long InitialLookbackNs, int Limit, int MaxQueries, long MinSpanNs = 1)
 {
     private const long Second = 1_000_000_000;
-    public static HistoryWindow Default { get; } = new(60 * Second, 30 * Second, 2 * Second, 300 * Second, 250, 64);
+    public static HistoryWindow Default { get; } = new(60 * Second, 30 * Second, 2 * Second, 300 * Second, 250, 64, Second);
 }
 
-public sealed record HistoryReadResult(string Status, string? Detail = null, bool CatchingUp = false);
+public sealed record HistoryReadResult(string Status, string? Detail = null, bool CatchingUp = false, bool ReadSucceeded = false);
 
 public sealed class HistoryPoller(ILogSource source, AuditStore store, string scope, string database, HistoryWindow window, Func<long> clock, AuditRules rules)
 {
-    public async Task<HistoryReadResult> RunOnceAsync(CancellationToken ct)
+    private long spanNs = window.MaxSpanNs;
+    private long? initialStart;
+
+    public async Task<HistoryReadResult> RunOnceAsync(CancellationToken ct, TimeSpan? queryTimeout = null)
     {
         var through = clock() - window.DelayNs;
-        long? cursor;
-        try { cursor = await store.ReadCursorAsync(scope, ct); }
+        AuditHistoryCursor? cursor;
+        try { cursor = await store.ReadHistoryCursorAsync(scope, ct); }
         catch (Exception) when (!ct.IsCancellationRequested) { return StorageError(); }
-        var next = Math.Min(cursor ?? through - window.InitialLookbackNs, through);
-        var start = cursor.HasValue ? next - window.OverlapNs : next;
-        var end = Math.Min(next + window.MaxSpanNs, through);
+        var next = Math.Min(cursor?.NextNs ?? (initialStart ??= through - window.InitialLookbackNs), through);
+        var start = cursor is not null ? next - window.OverlapNs : next;
+        var end = Math.Min(next + spanNs, through);
         var entries = new List<LogEntry>();
         var queries = 0;
+        var readFrom = start;
+        var readTo = end;
+        var rejected = cursor?.LastRejectedAuditNs;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (queryTimeout is { } timeout) budget.CancelAfter(timeout);
+
+        string? CoverageDetail() => rejected is { } ns
+            ? FormattableString.Invariant($"Сохранена неполная история: формат записи pgAudit не поддержан (последнее обнаружение: {DateTimeOffset.UnixEpoch.AddTicks(ns / 100):u}, время Loki).")
+            : null;
+        string WithCoverage(string detail) => CoverageDetail() is { } coverage ? $"{detail} {coverage}" : detail;
+
+        HistoryReadResult Blocked(string status, string reason, bool reduceSpan = false)
+        {
+            var smaller = Math.Max(window.MinSpanNs, (end - next) / 2);
+            var reduced = reduceSpan && smaller < end - next;
+            if (reduced) spanNs = smaller;
+            var retry = reduced ? " Следующая попытка использует меньшее окно." : " Позиция чтения сохранена без изменений.";
+            return new(status, WithCoverage(FormattableString.Invariant($"Заблокирован интервал Loki [{readFrom}, {readTo}) нс Unix: {reason}.{retry}")));
+        }
 
         async Task<bool> ReadAsync(long from, long to)
         {
             if (from >= to) return true;
+            (readFrom, readTo) = (from, to);
             if (++queries > window.MaxQueries) return false;
-            var batch = await source.QueryAsync(from, to, window.Limit, ct);
+            var batch = await source.QueryAsync(from, to, window.Limit, budget.Token);
+            if (batch.Any(e => e.TimestampNs < from || e.TimestampNs >= to))
+                throw new InvalidDataException("Loki returned entries outside the requested window.");
             if (batch.Count < window.Limit)
             {
-                if (batch.Any(e => e.TimestampNs < from || e.TimestampNs >= to))
-                    throw new InvalidDataException("Loki returned entries outside the requested window.");
                 entries.AddRange(batch);
                 return true;
             }
@@ -42,15 +65,26 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
 
         try
         {
-            if (!await ReadAsync(start, end)) return new("incomplete", "Предел запросов или записей Loki в одном окне; позиция сохранена без изменений.");
+            if (!await ReadAsync(start, end))
+                return queries > window.MaxQueries
+                    ? Blocked("incomplete", "исчерпан бюджет запросов", reduceSpan: true)
+                    : Blocked("incomplete", "достигнут предел записей с одной временной меткой");
+            budget.Token.ThrowIfCancellationRequested();
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { return new("unavailable", "Не удалось прочитать окно Loki; позиция сохранена без изменений."); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested)
+        {
+            return Blocked("incomplete", "исчерпан лимит времени чтения", reduceSpan: true);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { return Blocked("unavailable", "чтение не удалось"); }
 
         var events = new List<NormalizedAuditRecord>();
+        var previousRejected = rejected;
         foreach (var entry in entries)
         {
             ct.ThrowIfCancellationRequested();
-            if (PostgresLogParser.Parse(entry) is not { } item || item.Database != database) continue;
+            var item = PostgresLogParser.Parse(entry, out var rejectedDatabase);
+            if (rejectedDatabase == database) rejected = Math.Max(rejected ?? long.MinValue, entry.TimestampNs);
+            if (item is null || item.Database != database) continue;
             var id = PostgresLogParser.Hash(scope + ":" + item.Database + ":" + item.Identity);
             var result = rules.Evaluate(item);
             var classification = result.Classification is null ? null : result.Classification.HasUnclassified ? "unclassified" : "classified";
@@ -61,9 +95,12 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
             };
             events.Add(new(auditEvent, result.Warnings));
         }
-        try { await store.SaveBatchAsync(scope, end, events, ct); }
+        try { await store.SaveBatchAsync(scope, end, events, ct, rejected != previousRejected ? rejected : null); }
         catch (Exception) when (!ct.IsCancellationRequested) { return StorageError(); }
-        return end < through ? new("available", "Обрабатываются более ранние окна Loki.", true) : new("available");
+        var catchingUp = end < through;
+        if (!catchingUp) spanNs = window.MaxSpanNs;
+        var detail = catchingUp ? WithCoverage("Обрабатываются более ранние окна Loki.") : CoverageDetail();
+        return new(rejected is null ? "available" : "incomplete", detail, catchingUp, ReadSucceeded: true);
     }
 
     private static HistoryReadResult StorageError() => new("incomplete", "Не удалось прочитать или записать SQLite; история не подтверждена.");

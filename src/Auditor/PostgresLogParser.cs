@@ -8,8 +8,11 @@ namespace Auditor;
 
 public static class PostgresLogParser
 {
-    public static AuditEventContext? Parse(LogEntry entry)
+    public static AuditEventContext? Parse(LogEntry entry) => Parse(entry, out _);
+
+    public static AuditEventContext? Parse(LogEntry entry, out string? rejectedAuditDatabase)
     {
+        rejectedAuditDatabase = null;
         try
         {
             using var document = JsonDocument.Parse(entry.Line);
@@ -40,8 +43,14 @@ public static class PostgresLogParser
             if (message.StartsWith("connection authorized:", StringComparison.Ordinal)) return Event(AuditEventKind.Connection);
             if (message.StartsWith("disconnection:", StringComparison.Ordinal)) return Event(AuditEventKind.Disconnection);
             if (Get("error_severity") == "FATAL" && Get("state_code") is "28P01" or "28000") return Event(AuditEventKind.LoginFailure);
-            if (!message.StartsWith("AUDIT: ", StringComparison.Ordinal)) return null;
-            if (ParseCsv(message.AsSpan(7)) is not { Count: 9 } fields || fields[0] is not ("SESSION" or "OBJECT")) return null;
+            if (!message.StartsWith("AUDIT:", StringComparison.Ordinal)) return null;
+            var fields = message.StartsWith("AUDIT: ", StringComparison.Ordinal) ? ParseCsv(message.AsSpan(7)) : null;
+            if (fields is not { Count: 9 or 10 } || fields[0] is not ("SESSION" or "OBJECT") ||
+                (fields.Count == 10 && !ulong.TryParse(fields[9], NumberStyles.None, CultureInfo.InvariantCulture, out _)))
+            {
+                rejectedAuditDatabase = database;
+                return null;
+            }
             var tag = fields[4];
             var command = tag is { Length: > 0 and <= 50 } && tag.All(c => char.IsAsciiLetterUpper(c) || c == ' ') ? tag : null;
             var obj = fields[6];

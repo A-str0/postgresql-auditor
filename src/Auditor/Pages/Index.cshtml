@@ -17,10 +17,14 @@
             <p>Нет активного профиля. <a asp-page="/Settings">Настроить подключение</a></p>
         }
     </div>
-    @if (Model.GrafanaLink is { } grafana)
-    {
-        <a class="button secondary" href="@grafana" target="_blank" rel="noopener noreferrer">Открыть Grafana <span aria-hidden="true">↗</span><span class="sr-only"> (новая вкладка)</span></a>
-    }
+    <div class="overview-actions">
+        <a class="button secondary" asp-page="/Index" asp-route-range="@Model.Range.Key">Обновить данные</a>
+        @if (Model.GrafanaLink is { } grafana)
+        {
+            <a class="button secondary" href="@grafana" target="_blank" rel="noopener noreferrer">Открыть Grafana <span aria-hidden="true">↗</span><span class="sr-only"> (новая вкладка)</span></a>
+        }
+    </div>
+    <p class="snapshot-time">Страница сформирована <time datetime="@Model.Window.End.ToString("O")">@Model.Window.End.ToString("dd.MM.yyyy HH:mm:ss") UTC</time>. Данные не обновляются автоматически.</p>
 </section>
 
 <section aria-labelledby="sources-title" class="section-block">
@@ -94,14 +98,15 @@
     {
         @if (dashboard.CollectedThrough is { } through)
         {
-            <p class="history-meta">Обработанная граница журнала: <time datetime="@through.ToString("O")">@through.ToString("dd.MM HH:mm:ss") UTC</time>.</p>
+            <p class="history-meta">Позиция чтения Loki: <time datetime="@through.ToString("O")">@through.ToString("dd.MM HH:mm:ss") UTC</time>. Это время Loki, а не гарантия полноты событий PostgreSQL.</p>
         }
         @if (Model.HistoryDelayed)
         {
-            <p class="notice">История может отставать. Показаны только уже сохранённые данные.</p>
+            <p class="notice">Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные.</p>
         }
         @if (Model.HasRecordedEvents)
         {
+            <p class="history-meta">Ноль или пустой столбец означает, что за этот интервал нет сохранённых записей для показателя. Активность могла остаться вне наблюдения.</p>
             <div class="chart-grid">
             @foreach (var (series, index) in Model.Series.Select((series, index) => (series, index)))
             {
@@ -123,7 +128,7 @@
                         </svg>
                     </div>
                     <div class="plot-time" aria-hidden="true"><span>@Model.Window.Start.ToString("HH:mm")</span><span>@Model.Window.End.ToString("HH:mm")</span></div>
-                    <p class="plot-summary" id="@(chartId)-summary">@(series.Total == 0 ? "Нет записей за период" : $"Пик: {series.Peak} за {Model.Range.BucketLabel}")</p>
+                    <p class="plot-summary" id="@(chartId)-summary">@(series.Total == 0 ? "Нет сохранённых записей" : $"Пик: {series.Peak} за {Model.Range.BucketLabel}")</p>
                 </figure>
             }
             </div>
@@ -131,6 +136,7 @@
                 <summary>Значения по интервалам</summary>
                 <div class="table" role="region" aria-label="Активность по интервалам UTC" tabindex="0">
                     <table>
+                        <caption class="sr-only">Сохранённые записи: ноль не подтверждает отсутствие активности</caption>
                         <thead><tr><th scope="col">Начало (UTC)</th>@foreach (var series in Model.Series) { <th scope="col">@series.Label</th> }</tr></thead>
                         <tbody>
                         @for (var i = 0; i < AuditDashboardWindow.BucketCount; i++)

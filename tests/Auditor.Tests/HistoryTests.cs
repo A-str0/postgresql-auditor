@@ -30,6 +30,37 @@ public sealed class HistoryTests : IDisposable
         Assert.Null(PostgresLogParser.Parse(entry with { Line = """{"dbname":"demo","message":"arbitrary server log"}""" }));
     }
 
+    [Fact]
+    public async Task AuditWithVerifiedOptionalRowCountIsNormalized()
+    {
+        var store = Store;
+        var entry = Entry(Now - 1, 1) with { Line = """{"dbname":"demo","message":"AUDIT: SESSION,2,1,WRITE,UPDATE,TABLE,fixture.sample,UPDATE fixture.sample SET id=id+1,<not logged>,2"}""" };
+        var result = await Poll(store, new Logs([entry])).RunOnceAsync(None);
+        Assert.Equal("available", result.Status);
+        var item = Assert.Single((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
+        Assert.Equal("fixture.sample", item.ObjectName);
+        Assert.Equal("wide-update", Assert.Single((await store.ReadWarningsAsync("scope", "demo", None)).Items).Rule);
+    }
+
+    [Fact]
+    public async Task UnsupportedSelectedAuditRemainsVisibleAfterEmptyPollAndRestart()
+    {
+        var store = Store;
+        var entry = Entry(Now - 3, 1) with { Line = """{"dbname":"demo","message":"AUDIT: SESSION,2,1,WRITE,UPDATE,TABLE,fixture.sample,<not logged>,<not logged>,unverified"}""" };
+        var other = entry with { Line = entry.Line.Replace("\"demo\"", "\"other\"") };
+        Assert.Equal("available", (await Poll(store, new Logs([other])).RunOnceAsync(None)).Status);
+        await store.SaveBatchAsync("selected", Now - 3, [], None);
+        var result = await Poll(store, new Logs([entry]), "selected").RunOnceAsync(None);
+        Assert.Equal("incomplete", result.Status);
+        Assert.Contains("pgAudit", result.Detail);
+        Assert.DoesNotContain("unverified", result.Detail);
+        Assert.Equal(Now, await store.ReadCursorAsync("selected", None));
+        Assert.Empty((await store.ReadEventsAsync("selected", "demo", null, None)).Items);
+        var restarted = await Poll(Store, new Logs([]), "selected", Now + 10).RunOnceAsync(None);
+        Assert.Equal("incomplete", restarted.Status);
+        Assert.Contains("pgAudit", restarted.Detail);
+    }
+
     [Theory]
     [InlineData("6b16add0.117", "2026-12-07 13:00:00 UTC", 279, true)]
     [InlineData("6b16add0.117", "2026-12-07 13:00:01 UTC", 279, false)]
@@ -86,6 +117,42 @@ public sealed class HistoryTests : IDisposable
         Assert.Equal("incomplete", result.Status);
         Assert.Null(await store.ReadCursorAsync("scope", None));
         Assert.Empty((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
+    }
+
+    [Fact]
+    public async Task QueryBudgetRetriesSmallerWindowAndReachesLaterEvents()
+    {
+        var store = Store;
+        await store.SaveBatchAsync("scope", Now, [], None);
+        var logs = new Logs([Entry(Now + 2, 1), Entry(Now + 3, 2), Entry(Now + 9, 3)]);
+        var poller = new HistoryPoller(logs, store, "scope", "demo", Window with { MaxQueries = 2 }, () => Now + 10, new AuditRules(null));
+        var blocked = await poller.RunOnceAsync(None);
+        Assert.Equal("incomplete", blocked.Status);
+        Assert.Contains((Now + 4).ToString(), blocked.Detail);
+        Assert.Equal(Now, await store.ReadCursorAsync("scope", None));
+        Assert.True((await poller.RunOnceAsync(None)).CatchingUp);
+        Assert.Equal(Now + 5, await store.ReadCursorAsync("scope", None));
+        await poller.RunOnceAsync(None);
+        Assert.Equal(Now + 10, await store.ReadCursorAsync("scope", None));
+        Assert.Equal(3, (await store.ReadEventsAsync("scope", "demo", null, None)).Items.Count);
+    }
+
+    [Fact]
+    public async Task PersistedCursorStopsAtSaturatedTimestampUntilSourceCanServeIt()
+    {
+        var store = Store;
+        await store.SaveBatchAsync("scope", Now, [], None);
+        var blockedAt = Now + 1;
+        var later = Entry(Now + 3, 4);
+        var blocked = await Poll(store, new Logs([Entry(blockedAt, 1), Entry(blockedAt, 2), Entry(blockedAt, 3), later]), now: Now + 5).RunOnceAsync(None);
+        Assert.Equal("incomplete", blocked.Status);
+        Assert.Contains($"[{blockedAt}, {blockedAt + 1})", blocked.Detail);
+        Assert.Equal(Now, await store.ReadCursorAsync("scope", None));
+        Assert.Empty((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
+        var recovered = await Poll(store, new Logs([Entry(blockedAt, 1), Entry(blockedAt, 2), Entry(blockedAt + 1, 3), later]), now: Now + 5).RunOnceAsync(None);
+        Assert.Equal("available", recovered.Status);
+        Assert.Equal(Now + 5, await store.ReadCursorAsync("scope", None));
+        Assert.Equal(4, (await store.ReadEventsAsync("scope", "demo", null, None)).Items.Count);
     }
 
     [Fact]

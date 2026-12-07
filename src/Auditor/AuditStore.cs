@@ -21,6 +21,8 @@ public sealed record AuditWarningGroup(AuditWarning Latest, int Count, long Firs
 
 public sealed record AuditWarningFilter(string? Rule = null, string? Role = null, IPAddress? Client = null, long? SinceNs = null, bool ExactGroup = false);
 
+internal sealed record AuditHistoryCursor(long NextNs, long? LastRejectedAuditNs);
+
 public sealed class AuditStore(string path, AuditRetention? retention = null, TimeProvider? clock = null)
 {
     private readonly AuditRetention limits = ValidateRetention(retention ?? AuditRetention.Default);
@@ -58,6 +60,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
                         command.Transaction = transaction;
                         command.CommandText = """
                             CREATE TABLE IF NOT EXISTS cursors (source_key TEXT PRIMARY KEY, next_ns INTEGER NOT NULL);
+                            CREATE TABLE IF NOT EXISTS history_coverage (source_key TEXT PRIMARY KEY, last_rejected_audit_ns INTEGER NOT NULL);
                             CREATE TABLE IF NOT EXISTS events (
                                 id TEXT PRIMARY KEY, source_key TEXT NOT NULL, time_ns INTEGER NOT NULL, kind INTEGER NOT NULL,
                                 role TEXT, database_name TEXT NOT NULL, client TEXT, session_id TEXT, command TEXT, object_name TEXT, classification TEXT
@@ -92,16 +95,23 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         catch { await connection.DisposeAsync(); throw; }
     }
 
-    public async Task<long?> ReadCursorAsync(string scope, CancellationToken ct)
+    public async Task<long?> ReadCursorAsync(string scope, CancellationToken ct) => (await ReadHistoryCursorAsync(scope, ct))?.NextNs;
+
+    internal async Task<AuditHistoryCursor?> ReadHistoryCursorAsync(string scope, CancellationToken ct)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT next_ns FROM cursors WHERE source_key = $scope";
+        command.CommandText = """
+            SELECT cursors.next_ns, history_coverage.last_rejected_audit_ns
+            FROM cursors LEFT JOIN history_coverage USING (source_key) WHERE cursors.source_key = $scope
+            """;
         Add(command, "$scope", scope);
-        return (long?)await command.ExecuteScalarAsync(ct);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? new(reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetInt64(1)) : null;
     }
 
-    public async Task SaveBatchAsync(string scope, long cursor, IReadOnlyList<NormalizedAuditRecord> events, CancellationToken ct)
+    public async Task SaveBatchAsync(string scope, long cursor, IReadOnlyList<NormalizedAuditRecord> events, CancellationToken ct,
+        long? rejectedAuditNs = null)
     {
         await using var connection = await OpenAsync(ct);
         using var transaction = connection.BeginTransaction();
@@ -149,6 +159,15 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             Add(command, "$scope", scope);
             Add(command, "$cursor", cursor);
             await command.ExecuteNonQueryAsync(ct);
+            if (rejectedAuditNs is { } ns)
+            {
+                command.CommandText = """
+                    INSERT INTO history_coverage (source_key, last_rejected_audit_ns) VALUES ($scope, $rejected)
+                    ON CONFLICT(source_key) DO UPDATE SET last_rejected_audit_ns = MAX(last_rejected_audit_ns, excluded.last_rejected_audit_ns)
+                    """;
+                Add(command, "$rejected", ns);
+                await command.ExecuteNonQueryAsync(ct);
+            }
         }
         await PruneAsync(connection, transaction, ct);
         ct.ThrowIfCancellationRequested();

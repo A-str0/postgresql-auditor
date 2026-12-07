@@ -78,12 +78,12 @@ public sealed class ProfileState(Func<ConnectionProfile, CancellationToken, Task
         }
     }
 
-    public void PublishLoki(ProfileLease lease, string status, string? detail = null)
+    public void PublishLoki(ProfileLease lease, string status, string? detail = null, bool readSucceeded = false)
     {
         lock (gate)
         {
             if (view.Lease == lease)
-                view = view with { Loki = new(status, status == "available" ? DateTimeOffset.UtcNow : view.Loki.LastSuccess, detail) };
+                view = view with { Loki = new(status, readSucceeded ? DateTimeOffset.UtcNow : view.Loki.LastSuccess, detail) };
         }
     }
 }
