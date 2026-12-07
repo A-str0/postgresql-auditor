@@ -22,7 +22,7 @@
         @foreach (var (key, index) in Model.SensitiveTables.Select((key, index) => (key, index)))
         {
             var heading = $"sensitive-{index}";
-            <h3 id="@heading">@key.Schema<text>.</text>@key.Table</h3>
+            <h3 id="@heading">@(key.Schema + "." + key.Table)</h3>
             @if (rights.FindTable(key.Schema, key.Table) is not { } target)
             {
                 <p class="notice">Объект не найден среди табличных объектов снимка.</p>
