@@ -172,11 +172,17 @@ public sealed class AuditStoreTests : IDisposable
         var store = new AuditStore(path);
         var snapshot = new SessionSnapshot(279, DateTimeOffset.FromUnixTimeSeconds(0x6b16add0), "observer", "demo", null, null, "");
         var key = snapshot.HistoryKey("target");
-        Assert.Single((await store.ReadEventsAsync("target", "demo", null, None)).Items);
+        var legacy = Assert.Single((await store.ReadEventsAsync("target", "demo", null, None)).Items);
+        Assert.Null(legacy.ApplicationName);
+        Assert.Null(legacy.PgAuditClass);
         Assert.Empty((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items);
 
-        await store.SaveBatchAsync("target", time, [Record(1, time, key)], None);
-        Assert.Equal(Id(1), Assert.Single((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items).Id);
+        var replay = Record(1, time, key);
+        await store.SaveBatchAsync("target", time, [replay with { Event = replay.Event with { ApplicationName = "fixture-app", PgAuditClass = "DDL" } }], None);
+        var migrated = Assert.Single((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items);
+        Assert.Equal(Id(1), migrated.Id);
+        Assert.Equal("fixture-app", migrated.ApplicationName);
+        Assert.Equal("DDL", migrated.PgAuditClass);
     }
 
     private static NormalizedAuditRecord Record(int id, long time, string? sessionKey = null, string database = "demo",

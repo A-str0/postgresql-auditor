@@ -26,8 +26,24 @@ public sealed class HistoryTests : IDisposable
         var parsed = PostgresLogParser.Parse(audit)!;
         Assert.Equal(AuditEventKind.Statement, parsed.Kind);
         Assert.Equal("fixture.sample", parsed.ObjectName);
+        Assert.Equal("WRITE", parsed.PgAuditClass);
         Assert.Equal("UPDATE fixture.sample SET note='a,b'", parsed.Sql);
         Assert.Null(PostgresLogParser.Parse(entry with { Line = """{"dbname":"demo","message":"arbitrary server log"}""" }));
+    }
+
+    [Theory]
+    [InlineData("fixture-app_2.1", "fixture-app_2.1")]
+    [InlineData("synthetic 'secret'", null)]
+    [InlineData("fixture\nclient", null)]
+    [InlineData("0123456789012345678901234567890123456789012345678901234567890123", null)]
+    [InlineData("", null)]
+    public void KeepsOnlyCompactApplicationLabels(string label, string? expected)
+    {
+        var line = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            dbname = "demo", message = "connection authorized:", application_name = label
+        });
+        Assert.Equal(expected, PostgresLogParser.Parse(Entry(Now, 1) with { Line = line })!.ApplicationName);
     }
 
     [Fact]
@@ -184,12 +200,14 @@ public sealed class HistoryTests : IDisposable
         const string marker = "synthetic-secret-fragment";
         var source = Entry(Now - 1, 9) with
         {
-            Line = """{"dbname":"demo","session_start":"2026-12-07 12:00:00 UTC","session_id":"abc.2","line_num":9,"message":"AUDIT: SESSION,1,1,WRITE,UPDATE,,fixture.sample,UPDATE fixture.sample SET note='synthetic-secret-fragment',<not logged>"}"""
+            Line = """{"dbname":"demo","session_start":"2026-12-07 12:00:00 UTC","session_id":"abc.2","line_num":9,"application_name":"synthetic-client","message":"AUDIT: SESSION,1,1,WRITE,UPDATE,,fixture.sample,UPDATE fixture.sample SET note='synthetic-secret-fragment',<not logged>"}"""
         };
         await Poll(Store, new Logs([source])).RunOnceAsync(None);
         await Poll(Store, new Logs([source with { TimestampNs = Now }]), now: Now + 1).RunOnceAsync(None);
         var warning = Assert.Single((await Store.ReadWarningsAsync("scope", "demo", None)).Items);
         Assert.Equal("wide-update", warning.Rule);
+        Assert.Equal("synthetic-client", warning.Event.ApplicationName);
+        Assert.Equal("WRITE", warning.Event.PgAuditClass);
         Assert.Equal(warning.Event.Id, Assert.Single((await Store.ReadEventsAsync("scope", "demo", warning.Event.Id, None)).Items).Id);
         Assert.Empty((await Store.ReadWarningsAsync("scope", "other", None)).Items);
         foreach (var file in new[] { path, path + "-wal" }.Where(File.Exists))

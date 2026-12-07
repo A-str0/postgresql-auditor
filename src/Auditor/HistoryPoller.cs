@@ -91,6 +91,8 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
             var auditEvent = new AuditEvent(id, item.TimestampNs, item.Kind, item.Role, item.Database, item.Client, item.SessionId,
                 item.Command, item.ObjectName, classification)
             {
+                ApplicationName = item.ApplicationName,
+                PgAuditClass = item.PgAuditClass,
                 SessionKey = item.VerifiedSessionId is { } session ? PostgresSessionId.HistoryKey(scope, session) : null
             };
             events.Add(new(auditEvent, result.Warnings));
