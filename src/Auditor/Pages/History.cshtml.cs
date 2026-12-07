@@ -12,6 +12,9 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
     public string? SessionKey { get; private set; }
     public int PageNumber { get; private set; }
     public bool HasNext { get; private set; }
+    public RoleSnapshot? CurrentRole { get; private set; }
+    public DateTimeOffset? PrivilegesReadAt { get; private set; }
+    public bool PrivilegesStale { get; private set; }
     public AuditEventKind? Kind { get; private set; }
 
     public async Task OnGetAsync(string? id, string? session, int? kind, int? p, CancellationToken ct)
@@ -28,7 +31,18 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
         try
         {
             var result = await store.ReadEventsAsync(loki.HistoryKey(lease.Profile), lease.Profile.Database, id, ct, PageNumber, session, Kind);
-            if (lease == state.Current.Lease) (Events, HasNext) = result;
+            var current = state.Current;
+            if (lease == current.Lease)
+            {
+                (Events, HasNext) = result;
+                if (id is not null && Events.SingleOrDefault()?.Role is { } role &&
+                    current.Snapshot is { Privileges: { } privileges } snapshot)
+                {
+                    CurrentRole = privileges.Roles.FirstOrDefault(candidate => candidate.Name == role);
+                    PrivilegesReadAt = snapshot.ReadAt;
+                    PrivilegesStale = current.Postgres.Status != "available" || IndexModel.IsStale(current.Postgres, DateTimeOffset.UtcNow);
+                }
+            }
             else { Database = null; Error = "Профиль изменился. Обновите страницу."; }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { Error = "Локальное хранилище недоступно."; }

@@ -72,10 +72,11 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
                             CREATE INDEX IF NOT EXISTS events_target_time ON events (source_key, database_name, time_ns DESC, id DESC);
                             """;
                         await command.ExecuteNonQueryAsync(ct);
-                        command.CommandText = "SELECT count(*) FROM pragma_table_info('events') WHERE name = 'session_key'";
-                        if ((long)(await command.ExecuteScalarAsync(ct))! == 0)
+                        foreach (var column in new[] { "session_key", "application_name", "pgaudit_class" })
                         {
-                            command.CommandText = "ALTER TABLE events ADD COLUMN session_key TEXT";
+                            command.CommandText = $"SELECT count(*) FROM pragma_table_info('events') WHERE name = '{column}'";
+                            if ((long)(await command.ExecuteScalarAsync(ct))! != 0) continue;
+                            command.CommandText = $"ALTER TABLE events ADD COLUMN {column} TEXT";
                             await command.ExecuteNonQueryAsync(ct);
                         }
                         command.CommandText = """
@@ -125,19 +126,24 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             var warningReason = Add(warning, "$reason", null);
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT INTO events (id, source_key, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, session_key)
-                VALUES ($id, $scope, $time, $kind, $role, $database, $client, $session, $command, $object, $classification, $sessionKey)
-                ON CONFLICT(id) DO UPDATE SET session_key = excluded.session_key
-                WHERE events.session_key IS NULL AND excluded.session_key IS NOT NULL
+                INSERT INTO events (id, source_key, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, session_key, application_name, pgaudit_class)
+                VALUES ($id, $scope, $time, $kind, $role, $database, $client, $session, $command, $object, $classification, $sessionKey, $application, $auditClass)
+                ON CONFLICT(id) DO UPDATE SET
+                    session_key = COALESCE(events.session_key, excluded.session_key),
+                    application_name = COALESCE(events.application_name, excluded.application_name),
+                    pgaudit_class = COALESCE(events.pgaudit_class, excluded.pgaudit_class)
+                WHERE (events.session_key IS NULL AND excluded.session_key IS NOT NULL)
+                    OR (events.application_name IS NULL AND excluded.application_name IS NOT NULL)
+                    OR (events.pgaudit_class IS NULL AND excluded.pgaudit_class IS NOT NULL)
                 """;
             Add(command, "$scope", scope);
-            var names = new[] { "$id", "$time", "$kind", "$role", "$database", "$client", "$session", "$command", "$object", "$classification", "$sessionKey" };
+            var names = new[] { "$id", "$time", "$kind", "$role", "$database", "$client", "$session", "$command", "$object", "$classification", "$sessionKey", "$application", "$auditClass" };
             var values = names.Select(name => Add(command, name, null)).ToArray();
             foreach (var record in events)
             {
                 ct.ThrowIfCancellationRequested();
                 var item = record.Event;
-                object?[] row = [item.Id, item.TimestampNs, (int)item.Kind, item.Role, item.Database, item.Client?.ToString(), item.SessionId, item.Command, item.ObjectName, item.Classification, item.SessionKey];
+                object?[] row = [item.Id, item.TimestampNs, (int)item.Kind, item.Role, item.Database, item.Client?.ToString(), item.SessionId, item.Command, item.ObjectName, item.Classification, item.SessionKey, item.ApplicationName, item.PgAuditClass];
                 for (var i = 0; i < row.Length; i++) values[i].Value = row[i] ?? DBNull.Value;
                 await command.ExecuteNonQueryAsync(ct);
                 eventId.Value = item.Id;
@@ -205,7 +211,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification
+            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, application_name, pgaudit_class
             FROM events WHERE source_key = $scope AND database_name = $database
             """;
         if (id is not null) { command.CommandText += " AND id = $id"; Add(command, "$id", id); }
@@ -251,7 +257,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         var groups = new List<AuditWarningGroup>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-            groups.Add(new(new(ReadEvent(reader), reader.GetString(10), reader.GetString(11)), reader.GetInt32(12), reader.GetInt64(13)));
+            groups.Add(new(new(ReadEvent(reader), reader.GetString(12), reader.GetString(13)), reader.GetInt32(14), reader.GetInt64(15)));
         return AsPage(groups);
     }
 
@@ -267,7 +273,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     private const string WarningRows = """
-        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, w.rule, w.reason
+        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, e.application_name, e.pgaudit_class, w.rule, w.reason
         """;
     private const string WarningTarget = """
         FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
@@ -277,7 +283,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     {
         var warnings = new List<AuditWarning>();
         await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) warnings.Add(new(ReadEvent(reader), reader.GetString(10), reader.GetString(11)));
+        while (await reader.ReadAsync(ct)) warnings.Add(new(ReadEvent(reader), reader.GetString(12), reader.GetString(13)));
         return warnings;
     }
 
@@ -317,8 +323,19 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
              ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
             """;
         var recent = await ReadWarningRowsAsync(command, ct);
+        command.CommandText = """
+            SELECT role, sum(pgaudit_class = 'DDL'), sum(pgaudit_class = 'WRITE')
+            FROM events WHERE source_key = $scope AND database_name = $database
+              AND time_ns >= $start AND time_ns < $end AND kind = $statement
+              AND role IS NOT NULL AND pgaudit_class IN ('DDL', 'WRITE')
+            GROUP BY role ORDER BY count(*) DESC, role LIMIT 10
+            """;
+        var topRoles = new List<AuditRoleActivity>();
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                topRoles.Add(new(reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2)));
         transaction.Commit();
-        return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent);
+        return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent, topRoles);
     }
 
     public async Task<IReadOnlySet<string>> FindSessionsAsync(string scope, string database, IReadOnlyList<string> keys, CancellationToken ct)
@@ -353,7 +370,8 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
 
     private static AuditEvent ReadEvent(SqliteDataReader reader) => new(reader.GetString(0), reader.GetInt64(1), (AuditEventKind)reader.GetInt32(2),
         Text(reader, 3), reader.GetString(4), IPAddress.TryParse(Text(reader, 5), out var ip) ? ip : null,
-        Text(reader, 6), Text(reader, 7), Text(reader, 8), Text(reader, 9));
+        Text(reader, 6), Text(reader, 7), Text(reader, 8), Text(reader, 9))
+        { ApplicationName = Text(reader, 10), PgAuditClass = Text(reader, 11) };
 
     private static string? Text(SqliteDataReader reader, int index) => reader.IsDBNull(index) ? null : reader.GetString(index);
     private static SqliteParameter Add(SqliteCommand command, string name, object? value) => command.Parameters.AddWithValue(name, value ?? DBNull.Value);

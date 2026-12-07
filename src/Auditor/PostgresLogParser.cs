@@ -43,9 +43,22 @@ public static class PostgresLogParser
                 session == PostgresSessionId.Format(pid, startedAt) ? session : null;
             IPAddress.TryParse(Get("remote_host"), out var client);
             var role = Get("user") is { Length: > 0 and <= 63 } user && !user.Any(char.IsControl) ? user : null;
+            // A client-controlled label, not identity or evidence of privileges. Keep only compact identifiers.
+            var applicationLabel = Get("application_name");
+            if (applicationLabel is null && role is not null)
+            {
+                // PostgreSQL may log the startup label in the authorization message before setting the JSON field.
+                var authorization = $"connection authorized: user={role} database={database} application_name=";
+                if (message.StartsWith(authorization, StringComparison.Ordinal)) applicationLabel = message[authorization.Length..];
+            }
+            var application = applicationLabel is { Length: > 0 and <= 63 } label &&
+                label.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-') ? label : null;
             AuditEventContext Event(AuditEventKind kind, string? command = null, string? name = null, string? sql = null) =>
                 new(identity, timestamp, kind, role, database, client, session, command, name, sql)
-                { VerifiedSessionId = kind == AuditEventKind.LoginFailure ? null : verifiedSession };
+                {
+                    ApplicationName = application,
+                    VerifiedSessionId = kind == AuditEventKind.LoginFailure ? null : verifiedSession
+                };
 
             if (message.StartsWith("connection authorized:", StringComparison.Ordinal)) return Event(AuditEventKind.Connection);
             if (message.StartsWith("disconnection:", StringComparison.Ordinal)) return Event(AuditEventKind.Disconnection);
@@ -63,7 +76,10 @@ public static class PostgresLogParser
             var obj = fields[6];
             // Store plain object identifiers only, not arbitrary text, signatures, or pgAudit's raw CSV.
             var objectName = obj is { Length: > 0 and <= 190 } && obj.All(c => char.IsLetterOrDigit(c) || c is '_' or '.' or '$') ? obj : null;
-            return Event(AuditEventKind.Statement, command, objectName, fields[7] is "" or "<not logged>" or "<previously logged>" ? null : fields[7]);
+            return Event(AuditEventKind.Statement, command, objectName, fields[7] is "" or "<not logged>" or "<previously logged>" ? null : fields[7]) with
+            {
+                PgAuditClass = fields[3] is "DDL" or "WRITE" or "ROLE" or "READ" or "FUNCTION" or "MISC" or "MISC_SET" ? fields[3] : null
+            };
         }
         catch (JsonException) { return null; }
     }

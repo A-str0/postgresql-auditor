@@ -216,6 +216,12 @@ def main():
         rows = re.findall(r"<tbody>(.*?)</tbody>", linked, re.S)
         assert len(rows) == 1 and "Подключение" in rows[0] and "demo_limited" in rows[0]
         assert "demo_observer" not in rows[0] and session_link.startswith("/History?session=")
+        assert f">{SCHEMA}</td>" in rows[0], "application_name absent from normalized session history"
+        event_link = href(rows[0])
+        assert event_link and re.fullmatch(r"/History\?id=[0-9A-F]{64}", event_link)
+        event = html.unescape(web(event_link))
+        assert "Это не права на момент события" in event and "<strong>demo_limited</strong>" in event
+        assert re.search(r'/Privileges\?role=\d+#object-acl', event), "Missing current catalog link"
         for route in ("/", "/Sessions", "/Privileges", "/History", "/Warnings", "/Settings"):
             web(route)
         assert pid == psql(f"SELECT pid FROM pg_stat_activity WHERE pid={int(pid)}"), "Observer terminated fixture session"
@@ -247,6 +253,15 @@ def main():
     wait_for("configured address warning", lambda: "unknown-address" in web("/Warnings"))
     print("PASS invalid/empty/superuser form rejected; limited/full profile and connection history; address rule", flush=True)
 
+    privileges = html.unescape(web("/Privileges"))
+    sensitive = privileges.split('aria-labelledby="sensitive">', 1)[1].split("</section>", 1)[0]
+    assert "SUPERUSER в кластере:</strong> demo_admin" in sensitive and "fixture.sample" in sensitive
+    assert "<strong>SELECT</strong>: напрямую" in object_row(sensitive, ">demo_direct</th>")
+    nested_access = object_row(sensitive, ">demo_nested</th>")
+    assert "<strong>SELECT</strong>: наследование через demo_parent" in nested_access
+    assert "<strong>REFERENCES</strong>: PUBLIC" in nested_access
+    print("PASS application label, current role link and operator-selected sensitive table ACL provenance", flush=True)
+
     psql(f"CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.evidence (id integer, note text); "
          f"INSERT INTO {SCHEMA}.evidence VALUES (1,'synthetic'); "
          f"CREATE TABLE {SCHEMA}.discard (id integer);")
@@ -272,6 +287,11 @@ def main():
     counts = [int(value) for value in re.findall(r'data-count="(\d+)"', overview)]
     assert len(counts) == 5 and min(counts) > 0, counts
     assert SCHEMA + ".evidence" in overview and re.search(r'/History\?id=[0-9A-F]{64}', overview)
+    ranking = overview.split('aria-labelledby="top-roles"', 1)[1].split("</table>", 1)[0]
+    admin_counts = re.search(r'>demo_admin</th><td>(\d+)</td><td>(\d+)</td><td>(\d+)</td>', ranking)
+    assert admin_counts and int(admin_counts[1]) >= 4 and int(admin_counts[2]) >= 3
+    assert int(admin_counts[3]) == int(admin_counts[1]) + int(admin_counts[2])
+    print("PASS selected-period DDL/WRITE ranking counts retained pgAudit records", flush=True)
     assert "Интервал 2 часа" in html.unescape(web("/?range=24h"))
     assert "Интервал 5 мин" in html.unescape(web("/?range=unknown"))
     filtered = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History?kind=3")), re.S)[1:]
@@ -279,7 +299,8 @@ def main():
     activate(database="demo_other")
     wait_for("second database", lambda: health("available", "available", True) and "<strong>demo_other</strong>" in web("/History"))
     assert SCHEMA not in web("/History") and SCHEMA not in web("/Warnings") and SCHEMA not in web("/Privileges")
-    assert SCHEMA not in web("/?range=6h")
+    assert SCHEMA not in web("/?range=6h") and 'aria-labelledby="top-roles"' not in web("/?range=6h")
+    assert "fixture.sample" not in web("/Privileges")
     assert "История недоступна" not in html.unescape(web("/?range=6h"))
     assert "Сохранённых записей для этого выбора нет" in html.unescape(web(session_link))
     activate()

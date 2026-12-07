@@ -153,6 +153,22 @@
             <div class="surface empty-state"><strong>Нет сохранённых событий за этот период</strong><p>Это не подтверждает отсутствие активности в PostgreSQL. Попробуйте выбрать другой период.</p></div>
         }
     }
+    @if (Model.Dashboard is { } roleDashboard)
+    {
+        <h3 id="top-roles">Топ ролей по DDL/DML · @Model.Range.Label</h3>
+        <p class="section-intro" id="top-roles-unit">До 10 ролей подключения по сумме сохранённых записей pgAudit классов DDL и WRITE за выбранный период. Это не число SQL-операторов: одна операция может дать записи для нескольких объектов. Записи без роли или сохранённого класса не учитываются.</p>
+        @if (roleDashboard.TopRoles.Count > 0)
+        {
+            <div class="table" role="region" aria-labelledby="top-roles" aria-describedby="top-roles-unit" tabindex="0"><table>
+                <thead><tr><th scope="col">Роль</th><th scope="col">DDL</th><th scope="col">WRITE</th><th scope="col">Всего записей</th></tr></thead>
+                <tbody>@foreach (var role in roleDashboard.TopRoles)
+                {
+                    <tr><th scope="row" class="identifier">@role.Role</th><td>@role.DdlRecords</td><td>@role.WriteRecords</td><td>@role.Total</td></tr>
+                }</tbody>
+            </table></div>
+        }
+        else { <p class="surface empty-state">Нет подходящих сохранённых записей за этот период.</p> }
+    }
     <p class="retention-note">Только записи активного профиля, сохранённые Auditor. Лимит SQLite для всех профилей: до @Model.Retention.MaxAgeDays дн. и до @Model.Retention.MaxEvents.ToString("N0", numbers) событий. Сбор мог начаться позже начала периода; предупреждения считаются по правилам, а не по событиям.</p>
 </section>
 

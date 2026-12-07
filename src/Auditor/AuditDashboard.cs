@@ -22,4 +22,9 @@ public sealed record AuditDashboardWindow
 
 public readonly record struct AuditBucket(int Connections, int Disconnections, int LoginFailures, int Statements, int Warnings);
 
-public sealed record AuditDashboard(IReadOnlyList<AuditBucket> Buckets, DateTimeOffset? CollectedThrough, IReadOnlyList<AuditWarning> RecentWarnings);
+public sealed record AuditRoleActivity(string Role, int DdlRecords, int WriteRecords)
+{
+    public int Total => DdlRecords + WriteRecords;
+}
+
+public sealed record AuditDashboard(IReadOnlyList<AuditBucket> Buckets, DateTimeOffset? CollectedThrough, IReadOnlyList<AuditWarning> RecentWarnings, IReadOnlyList<AuditRoleActivity> TopRoles);

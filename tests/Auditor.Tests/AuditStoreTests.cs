@@ -91,6 +91,34 @@ public sealed class AuditStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task TopRolesCountRetainedPgAuditRecordsNotWarningsOrStatements()
+    {
+        var clock = new TestClock();
+        var window = new AuditDashboardWindow(clock.Now, TimeSpan.FromHours(1));
+        var start = TimestampNs(window.Start);
+        var end = TimestampNs(window.End);
+        var store = new AuditStore(path, clock: clock);
+        NormalizedAuditRecord Event(int id, long time, string? role, string? auditClass, string db = "demo",
+            AuditEventKind kind = AuditEventKind.Statement)
+        {
+            var record = Record(id, time, database: db, kind: kind);
+            return record with { Event = record.Event with { Role = role, PgAuditClass = auditClass } };
+        }
+        await store.SaveBatchAsync("target", end, [
+            Event(1, start, "bob", "DDL"), Event(2, end - 1, "bob", "WRITE"), Event(3, end - 1, "bob", "WRITE"),
+            Event(4, end - 1, "alice", "WRITE"), Event(5, end - 1, "charlie", "DDL"),
+            Event(6, start - 1, "wrong", "DDL"), Event(7, end, "wrong", "DDL"),
+            Event(8, end - 1, "wrong", "DDL", db: "other"), Event(9, end - 1, null, "WRITE"),
+            Event(10, end - 1, "wrong", "ROLE"), Event(11, end - 1, "legacy", null),
+            Event(12, end - 1, "wrong", "WRITE", kind: AuditEventKind.Connection),
+        ], None);
+        await store.SaveBatchAsync("other-source", end, [Event(13, end - 1, "wrong", "WRITE")], None);
+
+        var result = await store.ReadDashboardAsync("target", "demo", window, None);
+        Assert.Equal(new AuditRoleActivity[] { new("bob", 1, 2), new("alice", 0, 1), new("charlie", 1, 0) }, result.TopRoles);
+    }
+
+    [Fact]
     public async Task ReadDashboardDistinguishesUnconfirmedAndRetainedEmptyHistory()
     {
         var clock = new TestClock();
@@ -172,11 +200,17 @@ public sealed class AuditStoreTests : IDisposable
         var store = new AuditStore(path);
         var snapshot = new SessionSnapshot(279, DateTimeOffset.FromUnixTimeSeconds(0x6b16add0), "observer", "demo", null, null, "");
         var key = snapshot.HistoryKey("target");
-        Assert.Single((await store.ReadEventsAsync("target", "demo", null, None)).Items);
+        var legacy = Assert.Single((await store.ReadEventsAsync("target", "demo", null, None)).Items);
+        Assert.Null(legacy.ApplicationName);
+        Assert.Null(legacy.PgAuditClass);
         Assert.Empty((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items);
 
-        await store.SaveBatchAsync("target", time, [Record(1, time, key)], None);
-        Assert.Equal(Id(1), Assert.Single((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items).Id);
+        var replay = Record(1, time, key);
+        await store.SaveBatchAsync("target", time, [replay with { Event = replay.Event with { ApplicationName = "fixture-app", PgAuditClass = "DDL" } }], None);
+        var migrated = Assert.Single((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items);
+        Assert.Equal(Id(1), migrated.Id);
+        Assert.Equal("fixture-app", migrated.ApplicationName);
+        Assert.Equal("DDL", migrated.PgAuditClass);
     }
 
     private static NormalizedAuditRecord Record(int id, long time, string? sessionKey = null, string database = "demo",
