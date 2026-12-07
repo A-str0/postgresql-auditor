@@ -9,7 +9,22 @@ local.file_match "postgres" {
 
 loki.source.file "postgres" {
   targets = local.file_match.postgres.targets
+  forward_to = [loki.process.postgres.receiver]
+}
+
+loki.process "postgres" {
   forward_to = [loki.write.local.receiver]
+
+  stage.json {
+    expressions = { message = "message" }
+  }
+
+  // pgAudit is authoritative for normalized SQL events. Drop native statement echoes, not AUDIT lines or FATAL login errors.
+  stage.drop {
+    source = "message"
+    expression = "^(statement:|execute .*:)"
+    drop_counter_reason = "postgres_statement_echo"
+  }
 }
 
 loki.write "local" {

@@ -33,7 +33,7 @@ services:
       - -c
       - log_disconnections=on
       - -c
-      - log_statement=none
+      - log_statement=mod
       - -c
       - pgaudit.log=ddl,role,write
       - -c
