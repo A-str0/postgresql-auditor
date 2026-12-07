@@ -291,6 +291,7 @@ def main():
     admin_counts = re.search(r'>demo_admin</th><td>(\d+)</td><td>(\d+)</td><td>(\d+)</td>', ranking)
     assert admin_counts and int(admin_counts[1]) >= 4 and int(admin_counts[2]) >= 3
     assert int(admin_counts[3]) == int(admin_counts[1]) + int(admin_counts[2])
+    print("PASS selected-period DDL/WRITE ranking counts retained pgAudit records", flush=True)
     assert "Интервал 2 часа" in html.unescape(web("/?range=24h"))
     assert "Интервал 5 мин" in html.unescape(web("/?range=unknown"))
     filtered = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History?kind=3")), re.S)[1:]
@@ -309,7 +310,9 @@ def main():
     compose("stop", "loki")
     wait_for("Loki unavailable with PostgreSQL fresh", lambda: health("available", "unavailable", True))
     assert "Показаны только уже сохранённые" in html.unescape(web("/History"))
-    assert "История может отставать" in html.unescape(web("/")) and 'data-count=' in web("/")
+    outage_overview = html.unescape(web("/"))
+    assert "Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные." in outage_overview
+    assert 'data-count=' in outage_overview
     psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
     compose("start", "loki")
     wait_for("recovery and backlog", lambda: health("available", "available", True) and SCHEMA + ".backlog" in web("/History"))
