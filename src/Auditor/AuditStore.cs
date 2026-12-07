@@ -174,7 +174,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     public async Task<AuditPage<AuditEvent>> ReadEventsAsync(string scope, string database, string? id, CancellationToken ct,
-        int page = 1, string? sessionKey = null)
+        int page = 1, string? sessionKey = null, AuditEventKind? kind = null)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
@@ -184,6 +184,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             """;
         if (id is not null) { command.CommandText += " AND id = $id"; Add(command, "$id", id); }
         if (sessionKey is not null) { command.CommandText += " AND session_key = $session"; Add(command, "$session", sessionKey); }
+        if (kind is not null) { command.CommandText += " AND kind = $kind"; Add(command, "$kind", (int)kind.Value); }
         command.CommandText += " ORDER BY time_ns DESC, id DESC LIMIT $limit OFFSET $offset";
         Add(command, "$scope", scope); Add(command, "$database", database);
         AddPage<AuditEvent>(command, id is null ? page : 1);
@@ -198,17 +199,63 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, w.rule, w.reason
-            FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
-            ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT $limit OFFSET $offset
-            """;
+        command.CommandText = WarningRows + " ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT $limit OFFSET $offset";
         Add(command, "$scope", scope); Add(command, "$database", database);
         AddPage<AuditWarning>(command, page);
+        return AsPage(await ReadWarningRowsAsync(command, ct));
+    }
+
+    private const string WarningRows = """
+        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, w.rule, w.reason
+        FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
+        """;
+
+    private static async Task<List<AuditWarning>> ReadWarningRowsAsync(SqliteCommand command, CancellationToken ct)
+    {
         var warnings = new List<AuditWarning>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) warnings.Add(new(ReadEvent(reader), reader.GetString(10), reader.GetString(11)));
-        return AsPage(warnings);
+        return warnings;
+    }
+
+    public async Task<AuditDashboard> ReadDashboardAsync(string scope, string database, AuditDashboardWindow window, CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var transaction = connection.BeginTransaction(deferred: true);
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        Add(command, "$scope", scope);
+        command.CommandText = "SELECT next_ns FROM cursors WHERE source_key = $scope";
+        var cursor = (long?)await command.ExecuteScalarAsync(ct);
+        Add(command, "$database", database);
+        Add(command, "$start", AuditDashboardWindow.Nanoseconds(window.Start));
+        Add(command, "$end", AuditDashboardWindow.Nanoseconds(window.End));
+        Add(command, "$width", window.BucketWidth.Ticks * 100);
+        Add(command, "$connection", (int)AuditEventKind.Connection);
+        Add(command, "$disconnection", (int)AuditEventKind.Disconnection);
+        Add(command, "$loginFailure", (int)AuditEventKind.LoginFailure);
+        Add(command, "$statement", (int)AuditEventKind.Statement);
+        command.CommandText = """
+            SELECT (e.time_ns - $start) / $width AS bucket,
+                   sum(e.kind = $connection), sum(e.kind = $disconnection),
+                   sum(e.kind = $loginFailure), sum(e.kind = $statement),
+                   sum((SELECT count(*) FROM warnings WHERE event_id = e.id))
+            FROM events e WHERE e.source_key = $scope AND e.database_name = $database
+                AND e.time_ns >= $start AND e.time_ns < $end
+            GROUP BY bucket
+            """;
+        var buckets = new AuditBucket[AuditDashboardWindow.BucketCount];
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                buckets[reader.GetInt32(0)] = new(reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5));
+
+        command.CommandText = WarningRows + """
+             AND e.time_ns >= $start AND e.time_ns < $end
+             ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
+            """;
+        var recent = await ReadWarningRowsAsync(command, ct);
+        transaction.Commit();
+        return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent);
     }
 
     public async Task<IReadOnlySet<string>> FindSessionsAsync(string scope, string database, IReadOnlyList<string> keys, CancellationToken ct)

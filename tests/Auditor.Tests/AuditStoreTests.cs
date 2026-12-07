@@ -30,6 +30,54 @@ public sealed class AuditStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadDashboardBinsHalfOpenWindowAndCountsWarningRowsWithoutDuplicatingEvents()
+    {
+        var clock = new TestClock();
+        var window = new AuditDashboardWindow(clock.Now, TimeSpan.FromHours(1));
+        var store = new AuditStore(path, clock: clock);
+        var start = TimestampNs(window.Start);
+        var end = TimestampNs(window.End);
+        var boundary = TimestampNs(window.BucketStart(1));
+        await store.SaveBatchAsync("target", end, [
+            Record(1, start - 1), Record(2, end),
+            Record(3, start, kind: AuditEventKind.Connection),
+            Record(4, boundary - 1, kind: AuditEventKind.Disconnection),
+            Record(5, boundary, kind: AuditEventKind.LoginFailure),
+            Record(6, end - 1), Record(7, end - 1, database: "other"),
+        ], None);
+        await store.SaveBatchAsync("other-source", end, [Record(8, end - 1)], None);
+
+        var summary = await store.ReadDashboardAsync("target", "demo", window, None);
+        Assert.Equal(window.End, summary.CollectedThrough);
+        Assert.Equal(AuditDashboardWindow.BucketCount, summary.Buckets.Count);
+        Assert.Equal(new AuditBucket(1, 1, 0, 0, 4), summary.Buckets[0]);
+        Assert.Equal(new AuditBucket(0, 0, 1, 0, 2), summary.Buckets[1]);
+        Assert.All(summary.Buckets.Skip(2).SkipLast(1), bucket => Assert.Equal(default, bucket));
+        Assert.Equal(new AuditBucket(0, 0, 0, 1, 2), summary.Buckets[^1]);
+        Assert.Equal(new[] { (Id(6), "a"), (Id(6), "b"), (Id(5), "a"), (Id(5), "b"), (Id(4), "a") },
+            summary.RecentWarnings.Select(warning => (warning.Event.Id, warning.Rule)));
+        var failures = await store.ReadEventsAsync("target", "demo", null, None, kind: AuditEventKind.LoginFailure);
+        Assert.Equal(Id(5), Assert.Single(failures.Items).Id);
+    }
+
+    [Fact]
+    public async Task ReadDashboardDistinguishesUnconfirmedAndRetainedEmptyHistory()
+    {
+        var clock = new TestClock();
+        var window = new AuditDashboardWindow(clock.Now, TimeSpan.FromHours(24));
+        var store = new AuditStore(path, new(1, 1), clock);
+        var end = TimestampNs(window.End);
+        Assert.Null((await store.ReadDashboardAsync("target", "demo", window, None)).CollectedThrough);
+        await store.SaveBatchAsync("target", end, [Record(1, end - 2)], None);
+        await store.SaveBatchAsync("other-source", end, [Record(2, end - 1)], None);
+
+        var summary = await store.ReadDashboardAsync("target", "demo", window, None);
+        Assert.Equal(window.End, summary.CollectedThrough);
+        Assert.All(summary.Buckets, bucket => Assert.Equal(default, bucket));
+        Assert.Empty(summary.RecentWarnings);
+    }
+
+    [Fact]
     public async Task RetentionDropsExpiredAndOldestEventsAcrossScopesAndCascadesWarningsWithoutResettingCursors()
     {
         var clock = new TestClock();
@@ -101,8 +149,9 @@ public sealed class AuditStoreTests : IDisposable
         Assert.Equal(Id(1), Assert.Single((await store.ReadEventsAsync("target", "demo", null, None, sessionKey: key)).Items).Id);
     }
 
-    private static NormalizedAuditRecord Record(int id, long time, string? sessionKey = null, string database = "demo") =>
-        new(new AuditEvent(Id(id), time, AuditEventKind.Statement, "observer", database, null, "6b16add0.117", null, null, null)
+    private static NormalizedAuditRecord Record(int id, long time, string? sessionKey = null, string database = "demo",
+        AuditEventKind kind = AuditEventKind.Statement) =>
+        new(new AuditEvent(Id(id), time, kind, "observer", database, null, "6b16add0.117", null, null, null)
             { SessionKey = sessionKey }, [new("a", "reason A"), new("b", "reason B")]);
 
     private static string Id(int i) => i.ToString("X64");

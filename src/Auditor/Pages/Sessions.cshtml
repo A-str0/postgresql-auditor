@@ -1,25 +1,45 @@
 @page
 @model SessionsModel
 @{ ViewData["Title"] = "Сессии"; }
-<h1>Сессии</h1>
-<p>Клиентские сеансы кластера, доступные наблюдателю. Ссылка на историю появляется, только если найдена запись этого сеанса для выбранной БД. Короткие соединения могут попасть только в журнал.</p>
+<div class="page-heading">
+    <div class="eyebrow">Моментальный снимок · PostgreSQL</div>
+    <h1>Сессии</h1>
+    <p>Клиентские сеансы, видимые наблюдателю. Короткие соединения могут попасть только в журнал. Ссылка на историю появляется при подтверждённой связи с событием выбранной базы.</p>
+</div>
 @if (Model.View.Snapshot is { } snapshot)
 {
-    <p>Снимок: @snapshot.ReadAt.ToString("u").</p>
-    @if (Model.View.Postgres.Status != "available") { <p class="notice">Снимок устарел: PostgreSQL недоступен.</p> }
+    var sessions = Model.Sessions.ToArray();
+    <p class="section-intro">Снимок: <time datetime="@snapshot.ReadAt.ToString("O")">@snapshot.ReadAt.ToString("u")</time>.</p>
+    @if (Model.View.Postgres.Status != "available" || IndexModel.IsStale(Model.View.Postgres, DateTimeOffset.UtcNow)) { <p class="notice">Снимок устарел. Показано последнее успешное чтение.</p> }
     @if (!snapshot.Coverage.FullStatistics) { <p class="notice">Расширенная статистика не подтверждена. Часть полей или строк может быть недоступна.</p> }
-    <div class="table"><table>
-    <thead><tr><th>PID</th><th>Начало (UTC)</th><th>Роль</th><th>БД</th><th>Клиент</th><th>Состояние</th><th>Активность</th><th>История</th></tr></thead>
-    <tbody>@foreach (var row in snapshot.Sessions)
+    <form method="get" class="filter-bar" aria-label="Фильтры сеансов">
+        <div><label for="scope">Область</label><select id="scope" name="scope">
+            <option value="cluster" selected="@(!Model.DatabaseOnly)">Весь кластер</option>
+            <option value="database" selected="@Model.DatabaseOnly">Выбранная БД: @Model.View.Lease?.Profile.Database</option>
+        </select></div>
+        <div><label for="activity">Состояние</label><select id="activity" name="activity">
+            <option value="all" selected="@(!Model.ActiveOnly)">Все состояния</option>
+            <option value="active" selected="@Model.ActiveOnly">Только выполняют запрос</option>
+        </select></div>
+        <button type="submit" class="secondary">Применить</button>
+        <p>Видимых сеансов: <strong>@sessions.Length</strong></p>
+    </form>
+    @if (sessions.Length == 0) { <p class="surface empty-state">Нет видимых сеансов по этим условиям.</p> }
+    else
     {
-        <tr><td>@row.Pid</td><td>@row.StartedAt.ToString("u")</td><td>@row.Role</td><td>@row.Database</td><td>@row.Client</td><td>@row.State</td><td>@row.Activity</td><td>
-            @if (Model.HistoryLinks.TryGetValue(row.Pid, out var session))
-            {
-                <a asp-page="/History" asp-route-session="@session">События сеанса</a>
-            }
-            else { <text>—</text> }
-        </td></tr>
-    }</tbody></table></div>
-    @if (snapshot.Sessions.Count == 0) { <p>Видимых сеансов нет.</p> }
+        <p class="table-hint" id="sessions-scroll">На узком экране таблицу можно прокрутить вправо.</p>
+        <div class="table" tabindex="0" role="region" aria-label="Видимые сеансы" aria-describedby="sessions-scroll"><table class="wide-table">
+        <thead><tr><th scope="col">PID</th><th scope="col">Начало (UTC)</th><th scope="col">Роль</th><th scope="col">БД</th><th scope="col">Клиент</th><th scope="col">Состояние</th><th scope="col">Активность</th><th scope="col">История</th></tr></thead>
+        <tbody>@foreach (var row in sessions)
+        {
+            <tr><th scope="row" class="num">@row.Pid</th><td class="date-cell">@row.StartedAt.ToString("u")</td><td class="identifier">@(row.Role ?? "—")</td><td class="identifier">@(row.Database ?? "—")</td><td>@(row.Client?.ToString() ?? "—")</td><td>@(row.State ?? "—")</td><td>@row.Activity</td><td>
+                @if (Model.HistoryLinks.TryGetValue(row.Pid, out var session))
+                {
+                    <a asp-page="/History" asp-route-session="@session">События сеанса</a>
+                }
+                else { <text>—</text> }
+            </td></tr>
+        }</tbody></table></div>
+    }
 }
-else { <p>Снимок ещё не получен.</p> }
+else { <p class="surface empty-state">Снимок ещё не получен. <a asp-page="/Index">Проверить источники</a></p> }

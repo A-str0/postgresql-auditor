@@ -71,6 +71,8 @@ services:
     image: grafana/grafana:13.0.1
     environment:
       GF_SECURITY_ADMIN_PASSWORD: demo-grafana
+      GF_USERS_DEFAULT_LANGUAGE: ru-RU
+      GF_FEATURE_TOGGLES_SPLASHSCREEN: 'false'
       GF_ANALYTICS_REPORTING_ENABLED: 'false'
       GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: 'false'
@@ -96,6 +98,7 @@ services:
       Auditor__Loki__Source: demo
       Auditor__Loki__PostgresHost: postgres
       Auditor__Loki__PostgresPort: 5432
+      Auditor__Grafana__DashboardUrl: http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}/d/postgres-audit-demo
       Auditor__TrustedAddresses: '127.0.0.1,::1'
     ports:
       - '127.0.0.1:${DEMO_AUDITOR_PORT:-18080}:8080'

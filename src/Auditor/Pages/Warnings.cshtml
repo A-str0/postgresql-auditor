@@ -1,34 +1,39 @@
 @page
 @model WarningsModel
 @{ ViewData["Title"] = "Предупреждения"; }
-<h1>Предупреждения</h1>
-<p>Предупреждение объясняет решение правила, но не доказывает атаку, выполнение операции или коммит. Отсутствие предупреждения не означает, что действие безопасно.</p>
-<p>Контроль адресов: @(Model.AddressConfigurationInvalid ? "выключен — ошибка списка доверенных адресов" : Model.AddressCheckEnabled ? "включён" : "выключен — список доверенных адресов не задан").</p>
-@if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null))
+<div class="page-heading">
+    <div class="eyebrow">Правила аудита · SQLite</div>
+    <h1>Предупреждения</h1>
+    <p>Предупреждение объясняет срабатывание правила, но не доказывает атаку, выполнение операции или коммит. Отсутствие предупреждения не означает, что действие безопасно.</p>
+</div>
+<p class="section-intro">Контроль адресов: <strong>@(Model.AddressConfigurationInvalid ? "выключен — ошибка списка доверенных адресов" : Model.AddressCheckEnabled ? "включён" : "выключен — список доверенных адресов не задан")</strong>.</p>
+@if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null || IndexModel.IsStale(source, DateTimeOffset.UtcNow)))
 {
-    <p class="notice">Loki: @IndexModel.Status(source.Status). @source.Detail Показаны только уже сохранённые предупреждения.</p>
+    <p class="notice">Loki: @(source.Status == "available" && IndexModel.IsStale(source, DateTimeOffset.UtcNow) ? "чтение устарело" : IndexModel.Status(source.Status)). @source.Detail Показаны только уже сохранённые предупреждения.</p>
 }
-@if (Model.Error is not null) { <p class="notice">@Model.Error</p> }
-@if (Model.Database is { } database)
+@if (Model.Error is not null) { <p class="notice" role="status">@Model.Error</p> }
+else if (Model.Database is { } database)
 {
-    <p>База: <strong>@database</strong>. Сохранённые предупреждения, от новых к старым.</p>
-    @if (Model.Warnings.Count == 0) { <p>Сохранённых предупреждений нет.</p> }
+    <p class="section-intro">База: <strong>@database</strong> · Новые записи первыми</p>
+    @if (Model.Warnings.Count == 0) { <p class="surface empty-state">Сохранённых предупреждений нет.</p> }
     else
     {
-        <div class="table"><table>
-        <thead><tr><th>Время (UTC)</th><th>Источник</th><th>Контекст</th><th>Правило</th><th>Причина</th></tr></thead>
+        <p class="table-hint" id="warnings-scroll">На узком экране таблицу можно прокрутить вправо.</p>
+        <div class="table" tabindex="0" role="region" aria-label="Сохранённые предупреждения" aria-describedby="warnings-scroll"><table class="medium-table">
+        <thead><tr><th scope="col">Время (UTC)</th><th scope="col">Причина и правило</th><th scope="col">Контекст</th><th scope="col">Событие</th></tr></thead>
         <tbody>@foreach (var warning in Model.Warnings)
         {
             var item = warning.Event;
-            <tr><td>@item.OccurredAt.ToString("u")</td><td><a asp-page="/History" asp-route-id="@item.Id">Loki · @item.KindLabel</a></td><td>@item.Role @item.Client @item.Command @item.ObjectName</td><td><code>@warning.Rule</code></td><td>@warning.Reason</td></tr>
+            <tr><th scope="row" class="date-cell"><time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("dd.MM HH:mm:ss")</time></th><td><strong>@warning.Reason</strong><div><code>@warning.Rule</code></div></td><td>@item.Role @item.Client @item.Command @item.ObjectName</td><td><a asp-page="/History" asp-route-id="@item.Id">@item.KindLabel</a></td></tr>
         }</tbody></table></div>
     }
-    @if (Model.Error is null && (Model.PageNumber > 1 || Model.HasNext))
+    @if (Model.PageNumber > 1 || Model.HasNext)
     {
-        <nav aria-label="Страницы предупреждений">
-            @if (Model.PageNumber > 1) { <a asp-page="/Warnings" asp-route-p="@(Model.PageNumber - 1)" rel="prev">Назад</a> }
+        <nav class="pager" aria-label="Страницы предупреждений">
+            @if (Model.PageNumber > 1) { <a class="button secondary" asp-page="/Warnings" asp-route-p="@(Model.PageNumber - 1)" rel="prev">Назад</a> }
             <span>Страница @Model.PageNumber</span>
-            @if (Model.HasNext) { <a asp-page="/Warnings" asp-route-p="@(Model.PageNumber + 1)" rel="next">Далее</a> }
+            @if (Model.HasNext) { <a class="button secondary" asp-page="/Warnings" asp-route-p="@(Model.PageNumber + 1)" rel="next">Далее</a> }
         </nav>
     }
 }
+else { <p class="surface empty-state">Предупреждения недоступны без активного профиля и соответствующего потока Loki. <a asp-page="/Index">Проверить источники</a></p> }

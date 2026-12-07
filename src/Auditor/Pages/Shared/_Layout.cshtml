@@ -1,21 +1,37 @@
+@{
+    var current = ViewContext.RouteData.Values["page"] as string;
+    (string Path, string Label)[] links = [("/Index", "Обзор"), ("/Sessions", "Сессии"), ("/Privileges", "Права"), ("/History", "История"), ("/Warnings", "Предупреждения"), ("/Settings", "Настройки")];
+}
 <!doctype html>
 <html lang="ru">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0c1424">
     <title>@ViewData["Title"] — PostgreSQL Auditor</title>
-    <link rel="stylesheet" href="~/site.css">
+    <link rel="stylesheet" href="~/site.css" asp-append-version="true">
+    <script src="~/navigation.js" asp-append-version="true" defer></script>
 </head>
 <body>
-<header><strong>PostgreSQL Auditor</strong>
-<nav aria-label="Разделы">
-    <a asp-page="/Index">Покрытие</a>
-    <a asp-page="/Sessions">Сессии</a>
-    <a asp-page="/Privileges">Права</a>
-    <a asp-page="/History">История</a>
-    <a asp-page="/Warnings">Предупреждения</a>
-    <a asp-page="/Settings">Настройки</a>
-</nav></header>
-<main>@RenderBody()</main>
+<a class="skip-link" href="#main-content">К содержанию</a>
+<header class="site-header">
+    <div class="header-inner">
+        <a class="brand" asp-page="/Index">
+            <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="currentColor" /><path d="M7 17h4l2-6 4 11 3-8 2 3h3" fill="none" stroke="#0c1424" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span><small>PostgreSQL</small><strong>Auditor</strong></span>
+        </a>
+        <nav class="site-nav" aria-label="Основные разделы">
+            <button class="menu-button secondary" type="button" popovertarget="site-menu" aria-controls="site-menu"><span aria-hidden="true">☰</span> Разделы</button>
+            <ul class="site-menu" id="site-menu" popover="auto">
+            @foreach (var (path, label) in links)
+            {
+                <li><a asp-page="@path" aria-current="@(current == path ? "page" : null)">@label</a></li>
+            }
+            </ul>
+        </nav>
+    </div>
+</header>
+<main id="main-content" tabindex="-1" class="page-shell">@RenderBody()</main>
+<footer class="site-footer"><div><strong>PostgreSQL Auditor</strong><span>Только наблюдение · время в UTC</span></div></footer>
 </body>
 </html>

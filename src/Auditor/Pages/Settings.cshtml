@@ -1,15 +1,25 @@
 @page
 @model SettingsModel
 @{ ViewData["Title"] = "Настройки"; }
-<h1>Настройки подключения</h1>
-<p>Форма активирует временный профиль только после проверки связи. Профиль и пароль хранятся только в памяти процесса и теряются при перезапуске. Форма не меняет настройки запуска.</p>
-<p>Для запуска без оператора задайте параметры PostgreSQL и путь к файлу секрета в конфигурации Auditor. После перезапуска загружается этот профиль, если он задан. Режим TLS клиента PostgreSQL: <strong>@Model.Transport</strong>.</p>
+<div class="page-heading">
+    <div class="eyebrow">Профиль подключения</div>
+    <h1>Настройки подключения</h1>
+    <p>Подключение используется только для чтения. Новый профиль заменит текущий после успешной проверки связи.</p>
+</div>
 @if (Model.Error is not null) { <p class="notice" role="alert">@Model.Error</p> }
-<form method="post">
-    <label asp-for="Host">Хост</label><input asp-for="Host" required maxlength="253">
-    <label asp-for="Port">Порт</label><input asp-for="Port" required min="1" max="65535">
-    <label asp-for="Database">База данных</label><input asp-for="Database" required maxlength="63">
-    <label asp-for="UserName">Роль PostgreSQL</label><input asp-for="UserName" required maxlength="63" autocomplete="username">
-    <label for="password">Пароль</label><input type="password" id="password" name="password" required maxlength="1024" autocomplete="current-password">
-    <p><button type="submit">Проверить и активировать</button></p>
-</form>
+<div class="settings-grid">
+    <form method="post" class="surface settings-form" aria-label="Параметры PostgreSQL">
+        <div class="field"><label asp-for="Host">Хост</label><input asp-for="Host" required maxlength="253" spellcheck="false"></div>
+        <div class="field"><label asp-for="Port">Порт</label><input asp-for="Port" required min="1" max="65535"></div>
+        <div class="field"><label asp-for="Database">База данных</label><input asp-for="Database" required maxlength="63" spellcheck="false"></div>
+        <div class="field"><label asp-for="UserName">Роль PostgreSQL</label><input asp-for="UserName" required maxlength="63" autocomplete="username" spellcheck="false"></div>
+        <div class="field"><label for="password">Пароль</label><input type="password" id="password" name="password" required maxlength="1024" autocomplete="current-password"></div>
+        <button type="submit">Проверить и активировать</button>
+    </form>
+    <aside class="surface settings-help" aria-labelledby="profile-help">
+        <h2 id="profile-help">Как хранится профиль</h2>
+        <p>Роль наблюдателя не должна быть superuser. Режим TLS клиента PostgreSQL: <strong>@Model.Transport</strong>.</p>
+        <p>Введённые параметры и пароль хранятся только в памяти процесса до перезапуска. Форма не меняет конфигурацию запуска.</p>
+        <p>Для запуска без оператора задайте параметры PostgreSQL и путь к файлу секрета в конфигурации Auditor.</p>
+    </aside>
+</div>

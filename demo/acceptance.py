@@ -102,23 +102,57 @@ def verify_dashboard():
     assert rejected.returncode != 0 and "password authentication failed" in rejected.stderr
     dashboard = grafana("/api/dashboards/uid/postgres-audit-demo")
     assert dashboard["meta"]["provisioned"]
-    panels = {panel["title"]: panel["targets"][0] for panel in dashboard["dashboard"]["panels"]}
+    panels = {panel["id"]: panel for panel in dashboard["dashboard"]["panels"]}
     started_ms = str(int(RUN) // 1_000_000 - 3000)
-    for title, evidence in {
-        "Connections and disconnections": "connection authorized:",
-        "Authentication failures": "password authentication failed",
-        "pgAudit statements": "AUDIT: ",
+
+    def query_panel(query):
+        result = grafana("/api/ds/query", {"from": started_ms, "to": str(time.time_ns() // 1_000_000), "queries": [query]})
+        response = result["results"][query["refId"]]
+        assert response["status"] == 200, response
+        return response.get("frames", [])
+
+    for panel_id, evidence in {
+        1: "connection authorized:",
+        2: "password authentication failed",
+        3: "AUDIT: ",
     }.items():
-        query = dict(panels[title], intervalMs=1000, maxDataPoints=1000, maxLines=1000)
+        panel = panels[panel_id]
+        assert panel["type"] == "logs"
+        query = dict(panel["targets"][0], intervalMs=1000, maxDataPoints=1000, maxLines=1000)
 
         def marker_in_panel():
-            result = grafana("/api/ds/query", {"from": started_ms, "to": str(time.time_ns() // 1_000_000), "queries": [query]})
-            frames = result["results"][query["refId"]].get("frames", [])
-            return any(SCHEMA in value and evidence in value for frame in frames
+            return any(SCHEMA in value and evidence in value for frame in query_panel(query)
                        for column in frame["data"]["values"] for value in column if isinstance(value, str))
 
-        wait_for(title + " panel returns the synthetic marker", marker_in_panel)
-    print("PASS provisioned Grafana panels return live connection, auth failure and pgAudit markers", flush=True)
+        wait_for(panel["title"] + " returns the synthetic marker", marker_in_panel)
+
+    for panel_id in (10, 11, 12, 13):
+        panel = panels[panel_id]
+        assert panel["type"] == "timeseries"
+        assert panel["targets"][0]["queryType"] == "range"
+        query = dict(panel["targets"][0], intervalMs=5000, maxDataPoints=200)
+
+        def metric_samples():
+            frames = query_panel(query)
+            if not frames:
+                return False
+            assert len(frames) == 1, "Raw streams were not reduced to a single series"
+            frame = frames[0]
+            executed = frame["schema"]["meta"]["executedQueryString"]
+            step = re.search(r"\[([\w.]+)\]\)\)\s+Step: ([\w.]+)", executed)
+            assert step and step[1] == step[2], executed
+            fields = frame["schema"]["fields"]
+            assert [field["type"] for field in fields] == ["time", "number"]
+            times, counts = frame["data"]["values"]
+            assert len(times) == len(counts) and times == sorted(set(times))
+            return any(isinstance(count, (int, float)) and count > 0 and count % 1 == 0 for count in counts)
+
+        wait_for(panel["title"] + " returns live numeric samples", metric_samples)
+        if panel_id == 12:
+            empty_query = dict(query, expr=query["expr"].replace(" | json", f' |= "never_{RUN}" | json', 1))
+            assert not query_panel(empty_query), "No matches should be no data, not zero/success"
+
+    print("PASS Grafana: 4 live count_over_time matrices with window = step, no-data behavior, and 3 raw drilldowns", flush=True)
 
 
 def verify_pagination():
@@ -169,7 +203,7 @@ def main():
         pid = wait_for("active synthetic session", lambda: psql(
             f"SELECT pid FROM pg_stat_activity WHERE usename='demo_limited' AND application_name='{SCHEMA}'"))
         session_link = wait_for("active session has a matching historical connection", lambda: href(
-            object_row(web("/Sessions"), f"<td>{pid}</td>")))
+            object_row(web("/Sessions?scope=database&activity=active"), f'>{pid}</th>')))
         linked = html.unescape(web(session_link))
         rows = re.findall(r"<tbody>(.*?)</tbody>", linked, re.S)
         assert len(rows) == 1 and "Подключение" in rows[0] and "demo_limited" in rows[0]
@@ -225,9 +259,20 @@ def main():
     psql(f"UPDATE {SCHEMA}.evidence SET note='synthetic' /* WHERE id=1 */")
     psql(f"DROP TABLE {SCHEMA}.discard")
     wait_for("explained warnings", lambda: all(s in web("/Warnings") for s in (SCHEMA + ".evidence", "wide-update", "drop-or-truncate")))
+    overview = html.unescape(web("/?range=6h"))
+    assert '<time ' in overview and "Интервал 30 мин" in overview and 'from=now-6h&to=now' in overview
+    counts = [int(value) for value in re.findall(r'data-count="(\d+)"', overview)]
+    assert len(counts) == 5 and min(counts) > 0, counts
+    assert SCHEMA + ".evidence" in overview and re.search(r'/History\?id=[0-9A-F]{64}', overview)
+    assert "Интервал 2 часа" in html.unescape(web("/?range=24h"))
+    assert "Интервал 5 мин" in html.unescape(web("/?range=unknown"))
+    filtered = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History?kind=3")), re.S)[1:]
+    assert filtered and all("Ошибка входа" in row for row in filtered)
     activate(database="demo_other")
     wait_for("second database", lambda: health("available", "available", True) and "<strong>demo_other</strong>" in web("/History"))
     assert SCHEMA not in web("/History") and SCHEMA not in web("/Warnings") and SCHEMA not in web("/Privileges")
+    assert SCHEMA not in web("/?range=6h")
+    assert "История недоступна" not in html.unescape(web("/?range=6h"))
     assert "Сохранённых записей для этого выбора нет" in html.unescape(web(session_link))
     activate()
     wait_for("restored database", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
@@ -236,6 +281,7 @@ def main():
     compose("stop", "loki")
     wait_for("Loki unavailable with PostgreSQL fresh", lambda: health("available", "unavailable", True))
     assert "Показаны только уже сохранённые" in html.unescape(web("/History"))
+    assert "История может отставать" in html.unescape(web("/")) and 'data-count=' in web("/")
     psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
     compose("start", "loki")
     wait_for("recovery and backlog", lambda: health("available", "available", True) and SCHEMA + ".backlog" in web("/History"))
@@ -244,6 +290,7 @@ def main():
     compose("stop", "postgres")
     wait_for("stale PostgreSQL with Loki available", lambda: health("unavailable", "available", True))
     assert "Снимок устарел" in html.unescape(web("/Privileges"))
+    assert "Последний снимок устарел" in html.unescape(web("/"))
     compose("start", "postgres")
     wait_for("PostgreSQL recovered", lambda: health("available", "available", True))
     print("PASS PostgreSQL outage keeps prior snapshot visibly stale while Loki remains available", flush=True)

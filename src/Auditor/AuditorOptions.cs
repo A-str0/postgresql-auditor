@@ -15,6 +15,9 @@ public sealed class AuditorOptions(IConfiguration configuration)
     public AuditRetention Retention => new(section.GetValue("Retention:MaxAgeDays", AuditRetention.Default.MaxAgeDays),
         section.GetValue("Retention:MaxEvents", AuditRetention.Default.MaxEvents));
     public string? TrustedAddresses => section["TrustedAddresses"];
+    public Uri? GrafanaDashboard => Uri.TryCreate(section["Grafana:DashboardUrl"], UriKind.Absolute, out var dashboard) &&
+        dashboard.Scheme is "http" or "https" && dashboard.UserInfo.Length == 0 && dashboard.Query.Length == 0 &&
+        dashboard.Fragment.Length == 0 ? dashboard : null;
     public SslMode SslMode => section.GetValue("Postgres:SslMode", SslMode.VerifyFull);
 
     public LokiOptions? Loki => Uri.TryCreate(section["Loki:Url"]?.TrimEnd('/') + "/", UriKind.Absolute, out var url) &&

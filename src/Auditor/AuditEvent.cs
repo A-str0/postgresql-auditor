@@ -9,7 +9,8 @@ public sealed record AuditEvent(string Id, long TimestampNs, AuditEventKind Kind
 {
     public string? SessionKey { get; init; }
     public DateTimeOffset OccurredAt => DateTimeOffset.UnixEpoch.AddTicks(TimestampNs / 100);
-    public string KindLabel => Kind switch
+    public string KindLabel => Label(Kind);
+    public static string Label(AuditEventKind kind) => kind switch
     {
         AuditEventKind.Connection => "Подключение",
         AuditEventKind.Disconnection => "Завершение сеанса",
