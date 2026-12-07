@@ -1,5 +1,6 @@
 using Auditor;
 using Npgsql;
+using Microsoft.Extensions.Configuration;
 
 public sealed class DemoPostgresFactAttribute : FactAttribute
 {
@@ -31,6 +32,25 @@ public sealed class PrivilegeTests
         Assert.Equal(PrivilegeOrigin.Inherited, Assert.Single(snapshot.Origins(4, table, "SELECT")).Origin);
         Assert.Empty(snapshot.Origins(5, table, "SELECT"));
         Assert.Empty(snapshot.Origins(2, table, "UPDATE"));
+    }
+
+    [Fact]
+    public void SensitiveTableConfigurationUsesExactIdentifiersAndDeduplicates()
+    {
+        var options = new AuditorOptions(new ConfigurationBuilder().AddInMemoryCollection(
+            Enumerable.Range(0, 2).SelectMany(index => new Dictionary<string, string?>
+            {
+                [$"Auditor:SensitiveTables:{index}:Database"] = "demo",
+                [$"Auditor:SensitiveTables:{index}:Schema"] = "Fixture.WithDot",
+                [$"Auditor:SensitiveTables:{index}:Table"] = "Sample"
+            })).Build());
+        Assert.Equal(new SensitiveTable("demo", "Fixture.WithDot", "Sample"), Assert.Single(options.SensitiveTables));
+        var expected = new AuditedObject(10, AuditedObjectKind.Table, "Fixture.WithDot", "Sample", 1, false, []);
+        var snapshot = new PrivilegeSnapshot([Role(1, "admin") with { Superuser = true }], [],
+            [expected, expected with { Oid = 11, Schema = "other" }, expected with { Oid = 12, Name = "sample" }], []);
+        Assert.Same(expected, snapshot.FindTable("Fixture.WithDot", "Sample"));
+        Assert.Null(snapshot.FindTable("fixture.withdot", "Sample"));
+        Assert.All(snapshot.ObjectPrivileges(1, expected), item => Assert.Equal(PrivilegeOrigin.Superuser, Assert.Single(item.Origins).Origin));
     }
 
     [DemoPostgresFact]

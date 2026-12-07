@@ -2,13 +2,15 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace Auditor.Pages;
 
-public sealed class PrivilegesModel(ProfileState state) : PageModel
+public sealed class PrivilegesModel(ProfileState state, AuditorOptions options) : PageModel
 {
     public ProfileView View { get; private set; } = null!;
     public RoleSnapshot? Selected { get; private set; }
+    public IReadOnlyList<SensitiveTable> SensitiveTables { get; private set; } = [];
     public void OnGet(long? role)
     {
         View = state.Current;
+        SensitiveTables = options.SensitiveTables.Where(item => item.Database == View.Lease?.Profile.Database).ToArray();
         var roles = View.Snapshot?.Privileges?.Roles;
         Selected = roles?.FirstOrDefault(r => r.Oid == role) ?? roles?.FirstOrDefault(r => r.Name == View.Lease?.Profile.User);
     }

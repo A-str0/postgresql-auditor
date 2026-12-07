@@ -14,6 +14,14 @@ public sealed class AuditorOptions(IConfiguration configuration)
     public string StorePath => section["StorePath"] ?? "auditor.db";
     public AuditRetention Retention => new(section.GetValue("Retention:MaxAgeDays", AuditRetention.Default.MaxAgeDays),
         section.GetValue("Retention:MaxEvents", AuditRetention.Default.MaxEvents));
+    public IReadOnlyList<SensitiveTable> SensitiveTables { get; } = configuration.GetSection("Auditor:SensitiveTables").GetChildren().Select(item =>
+        new SensitiveTable(RequiredName(item, "Database"), RequiredName(item, "Schema"), RequiredName(item, "Table")))
+        .Distinct().ToArray();
+
+    private static string RequiredName(IConfiguration item, string field) =>
+        item[field] is { Length: > 0 } value && !value.Any(char.IsControl)
+            ? value : throw new InvalidOperationException($"SensitiveTables entry requires a non-empty {field} identifier without control characters.");
+
     public string? TrustedAddresses => section["TrustedAddresses"];
     public Uri? GrafanaDashboard => Uri.TryCreate(section["Grafana:DashboardUrl"], UriKind.Absolute, out var dashboard) &&
         dashboard.Scheme is "http" or "https" && dashboard.UserInfo.Length == 0 && dashboard.Query.Length == 0 &&

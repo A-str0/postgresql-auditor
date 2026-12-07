@@ -11,9 +11,43 @@
     <p class="section-intro">База: <strong>@Model.View.Lease?.Profile.Database</strong> · Снимок: <time datetime="@snapshot.ReadAt.ToString("O")">@snapshot.ReadAt.ToString("u")</time></p>
     @if (Model.View.Postgres.Status != "available" || IndexModel.IsStale(Model.View.Postgres, DateTimeOffset.UtcNow)) { <p class="notice">Снимок устарел. Показано последнее успешное чтение.</p> }
     <nav class="pager" aria-label="Перейти к разделу">
-        <a href="#roles">Роли</a><a href="#membership">Членство</a><a href="#object-acl">Объекты и ACL</a><a href="#default-acl">Будущие объекты</a>
+        <a href="#sensitive">Чувствительные таблицы</a><a href="#roles">Роли</a><a href="#membership">Членство</a><a href="#object-acl">Объекты и ACL</a><a href="#default-acl">Будущие объекты</a>
     </nav>
     <p class="table-hint">На узком экране таблицы можно прокручивать вправо.</p>
+    <section class="section-block" aria-labelledby="sensitive">
+        <h2 id="sensitive">SUPERUSER и чувствительные таблицы</h2>
+        <p><strong>SUPERUSER в кластере:</strong> @string.Join(", ", rights.Roles.Where(role => role.Superuser).Select(role => role.Name).DefaultIfEmpty("не обнаружены"))</p>
+        <p class="section-intro">Перечень задаёт оператор для этой БД. Показаны поддерживаемые права существующих объектов, в том числе для групповых ролей без LOGIN; это не проверка возможности выполнить конкретный запрос.</p>
+        @if (Model.SensitiveTables.Count == 0) { <p class="surface empty-state">Список чувствительных таблиц для этой БД не настроен.</p> }
+        @foreach (var (key, index) in Model.SensitiveTables.Select((key, index) => (key, index)))
+        {
+            var heading = $"sensitive-{index}";
+            <h3 id="@heading">@key.Schema<text>.</text>@key.Table</h3>
+            @if (rights.FindTable(key.Schema, key.Table) is not { } target)
+            {
+                <p class="notice">Объект не найден среди табличных объектов снимка.</p>
+                continue;
+            }
+            var rows = rights.Roles.Select(role => (Role: role, Grants: rights.ObjectPrivileges(role.Oid, target).ToArray()))
+                .Where(row => row.Grants.Length > 0).ToArray();
+            @if (rows.Length == 0) { <p class="surface empty-state">Поддерживаемых объектных прав не найдено.</p> }
+            else
+            {
+                <div class="table" tabindex="0" role="region" aria-labelledby="@heading"><table class="medium-table">
+                    <thead><tr><th scope="col">Роль</th><th scope="col">LOGIN</th><th scope="col">Права и источники</th></tr></thead>
+                    <tbody>@foreach (var row in rows)
+                    {
+                        <tr><th scope="row" class="identifier">@row.Role.Name</th><td>@(row.Role.CanLogin ? "Да" : "Нет")</td><td>
+                        @foreach (var item in row.Grants)
+                        {
+                            <div><strong>@item.Privilege</strong>: @string.Join("; ", item.Origins.Select(grant => PrivilegesModel.OriginLabel(rights, grant)))</div>
+                        }
+                        </td></tr>
+                    }</tbody>
+                </table></div>
+            }
+        }
+    </section>
     <section class="section-block" aria-labelledby="roles">
         <h2 id="roles">Роли</h2>
         <div class="table" tabindex="0" role="region" aria-labelledby="roles"><table class="wide-table">
@@ -54,7 +88,7 @@
             </td><td>
             @if (Model.Selected is { } selected)
             {
-                var effective = target.SupportedPrivileges.Select(p => (Privilege: p, Origins: rights.Origins(selected.Oid, target, p))).Where(p => p.Origins.Count > 0).ToArray();
+                var effective = rights.ObjectPrivileges(selected.Oid, target).ToArray();
                 @if (effective.Length == 0) { <span>Нет поддерживаемых объектных прав</span> }
                 @foreach (var item in effective)
                 {

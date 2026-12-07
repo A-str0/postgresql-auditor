@@ -12,6 +12,8 @@ public sealed record Membership(long Member, long GrantedRole, long Grantor, boo
 public sealed record AclGrant(long Grantee, long Grantor, string Privilege, bool Grantable);
 public sealed record FutureGrant(long Owner, string? Schema, string ObjectType, AclGrant? Grant);
 public sealed record EffectiveGrant(PrivilegeOrigin Origin, long Via, AclGrant? Acl = null);
+public sealed record ObjectPrivilege(string Privilege, IReadOnlyList<EffectiveGrant> Origins);
+public sealed record SensitiveTable(string Database, string Schema, string Table);
 
 public sealed record AuditedObject(long Oid, AuditedObjectKind Kind, string? Schema, string Name, long Owner, bool BuiltInAcl, IReadOnlyList<AclGrant> Acl)
 {
@@ -39,6 +41,13 @@ public sealed class PrivilegeSnapshot(IReadOnlyList<RoleSnapshot> roles, IReadOn
     public IReadOnlyList<FutureGrant> FutureGrants { get; } = futureGrants;
 
     public string RoleName(long oid) => oid == 0 ? "PUBLIC" : rolesByOid.TryGetValue(oid, out var role) ? role.Name : $"OID {oid}";
+
+    public AuditedObject? FindTable(string schema, string table) => Objects.FirstOrDefault(target =>
+        target.Kind == AuditedObjectKind.Table && target.Schema == schema && target.Name == table);
+
+    public IEnumerable<ObjectPrivilege> ObjectPrivileges(long role, AuditedObject target) => target.SupportedPrivileges
+        .Select(privilege => new ObjectPrivilege(privilege, Origins(role, target, privilege)))
+        .Where(item => item.Origins.Count > 0);
 
     public IReadOnlyList<EffectiveGrant> Origins(long role, AuditedObject target, string privilege)
     {
