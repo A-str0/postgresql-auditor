@@ -114,6 +114,11 @@ p { margin-block: .65rem; }
 .empty-state { color: var(--muted); }
 .empty-state strong { color: var(--ink); }
 .empty-state p { margin: .2rem 0 0; }
+.warning-results { list-style: none; margin: 0; padding: 0; }
+.warning-results li { padding: .75rem .9rem; overflow-wrap: anywhere; }
+.warning-results li + li { border-block-start: 1px solid var(--line); }
+.warning-results a { display: inline-block; margin-block-start: .35rem; }
+.filter-bar > div { min-inline-size: 0; max-inline-size: 100%; }
 .warning-list { list-style: none; padding: 0; margin: 0; }
 .warning-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .25rem 1rem; align-items: baseline; padding: .65rem .9rem; overflow-wrap: anywhere; }
 .warning-list li + li { border-block-start: 1px solid var(--line); }

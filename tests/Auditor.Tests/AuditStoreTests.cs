@@ -30,6 +30,36 @@ public sealed class AuditStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task WarningGroupsKeepDistinctWarningVisibleAndPageOriginalEvents()
+    {
+        var clock = new TestClock();
+        var store = new AuditStore(path, clock: clock);
+        var time = TimestampNs(clock.Now);
+        var repeat = new RuleWarning("unknown-address", "Address warning");
+        NormalizedAuditRecord Observer(int id, long timestamp) => Record(id, timestamp) with { Warnings = [repeat] };
+        await store.SaveBatchAsync("target", time, [
+            .. Enumerable.Range(1, 50).Select(i => Observer(i, time - 100 + i)),
+            Observer(51, time) with { Event = Record(51, time).Event with { Role = "other", Client = System.Net.IPAddress.Loopback } },
+            Record(52, time - 100) with { Warnings = [new("wide-update", "Distinct warning")] },
+            Observer(53, time) with { Event = Record(53, time).Event with { Database = "other" } },
+        ], None);
+        await store.SaveBatchAsync("other", time, [Observer(54, time)], None);
+
+        var groups = await store.ReadWarningGroupsAsync("target", "demo", new(), None);
+        Assert.False(groups.HasNext);
+        Assert.Equal(new[] { (Id(51), 1), (Id(50), 50), (Id(52), 1) }, groups.Items.Select(g => (g.Latest.Event.Id, g.Count)));
+        Assert.Equal(time - 99, groups.Items[1].FirstTimestampNs);
+        Assert.Equal(time - 50, groups.Items[1].Latest.Event.TimestampNs);
+
+        var groupFilter = new AuditWarningFilter(Rule: repeat.Rule, Role: "observer", ExactGroup: true);
+        var evidence = await store.ReadWarningsAsync("target", "demo", None, filter: groupFilter);
+        Assert.False(evidence.HasNext);
+        Assert.Equal(Enumerable.Range(1, 50).Reverse().Select(Id), evidence.Items.Select(w => w.Event.Id));
+        var filtered = await store.ReadWarningGroupsAsync("target", "demo", groupFilter with { SinceNs = time - 85, ExactGroup = false }, None);
+        Assert.Equal(36, Assert.Single(filtered.Items).Count);
+    }
+
+    [Fact]
     public async Task ReadDashboardBinsHalfOpenWindowAndCountsWarningRowsWithoutDuplicatingEvents()
     {
         var clock = new TestClock();

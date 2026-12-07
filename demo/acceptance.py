@@ -158,20 +158,28 @@ def verify_dashboard():
 def verify_pagination():
     psql(f"CREATE TABLE {SCHEMA}.paged (id integer); INSERT INTO {SCHEMA}.paged VALUES (1)")
     psql(";".join(f"UPDATE {SCHEMA}.paged SET id={row}" for row in range(60)))
-    for route in ("/History", "/Warnings"):
-        def two_pages():
-            first = web(route)
-            next_page = href(first, rel="next")
-            if not next_page:
-                return False
-            second = web(next_page)
-            first_ids, second_ids = (re.findall(r'/History\?id=([0-9A-F]{64})', page) for page in (first, second))
-            return (next_page == route + "?p=2" and href(second, rel="prev") == route + "?p=1" and
-                    len(first_ids) == 50 and second_ids and not set(first_ids) & set(second_ids) and
-                    (first + second).count(SCHEMA + ".paged") >= 60)
+    def two_pages(route):
+        first = web(route)
+        next_page = href(first, rel="next")
+        if not next_page:
+            return False
+        second = web(next_page)
+        prev_page = href(second, rel="prev")
+        first_ids, second_ids = (re.findall(r'/History\?id=([0-9A-F]{64})', page) for page in (first, second))
+        return (next_page and prev_page and len(first_ids) == 50 and second_ids
+                and not set(first_ids) & set(second_ids)
+                and re.findall(r'/History\?id=([0-9A-F]{64})', web(prev_page)) == first_ids
+                and (first + second).count(SCHEMA + ".paged") >= 60)
 
-        wait_for(route + " exposes two distinct pages", two_pages)
-    print("PASS History and Warnings expose second pages and working back links", flush=True)
+    def grouped_evidence():
+        groups = web("/Warnings?rule=wide-update")
+        group = next((item for item in re.findall(r"<li>.*?</li>", groups, re.S) if SCHEMA + ".paged" in item), "")
+        evidence = href(group)
+        return evidence and evidence.startswith("/Warnings?") and "evidence=true" in evidence and two_pages(evidence)
+
+    wait_for("History exposes two distinct pages", lambda: two_pages("/History"))
+    wait_for("grouped Warnings expose two distinct pages of original evidence", grouped_evidence)
+    print("PASS History and grouped warning evidence expose second pages and working back links", flush=True)
 
 
 def sqlite_evidence(directory):

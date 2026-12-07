@@ -14,6 +14,13 @@ public sealed record AuditPage<T>(IReadOnlyList<T> Items, bool HasNext)
     public const int Size = 50;
 }
 
+public sealed record AuditWarningGroup(AuditWarning Latest, int Count, long FirstTimestampNs)
+{
+    public DateTimeOffset FirstOccurredAt => DateTimeOffset.UnixEpoch.AddTicks(FirstTimestampNs / 100);
+}
+
+public sealed record AuditWarningFilter(string? Rule = null, string? Role = null, IPAddress? Client = null, long? SinceNs = null, bool ExactGroup = false);
+
 public sealed class AuditStore(string path, AuditRetention? retention = null, TimeProvider? clock = null)
 {
     private readonly AuditRetention limits = ValidateRetention(retention ?? AuditRetention.Default);
@@ -195,18 +202,55 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         return AsPage(events);
     }
 
-    public async Task<AuditPage<AuditWarning>> ReadWarningsAsync(string scope, string database, CancellationToken ct, int page = 1)
+    public async Task<AuditPage<AuditWarning>> ReadWarningsAsync(string scope, string database, CancellationToken ct, int page = 1,
+        AuditWarningFilter? filter = null)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
-        command.CommandText = WarningRows + " ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT $limit OFFSET $offset";
+        command.CommandText = WarningRows + " " + WarningTarget + FilterWarnings(command, filter)
+            + " ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT $limit OFFSET $offset";
         Add(command, "$scope", scope); Add(command, "$database", database);
         AddPage<AuditWarning>(command, page);
         return AsPage(await ReadWarningRowsAsync(command, ct));
     }
 
+    public async Task<AuditPage<AuditWarningGroup>> ReadWarningGroupsAsync(string scope, string database, AuditWarningFilter filter,
+        CancellationToken ct, int page = 1)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = "WITH ranked AS (" + WarningRows + """
+            , count(*) OVER warning_group AS event_count, min(e.time_ns) OVER warning_group AS first_ns,
+              row_number() OVER (warning_group ORDER BY e.time_ns DESC, e.id DESC) AS rank_in_group
+            """ + " " + WarningTarget + FilterWarnings(command, filter) + """
+             WINDOW warning_group AS (PARTITION BY w.rule, e.role, e.client)
+            ) SELECT * FROM ranked WHERE rank_in_group = 1
+            ORDER BY time_ns DESC, id DESC, rule LIMIT $limit OFFSET $offset
+            """;
+        Add(command, "$scope", scope); Add(command, "$database", database);
+        AddPage<AuditWarningGroup>(command, page);
+        var groups = new List<AuditWarningGroup>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            groups.Add(new(new(ReadEvent(reader), reader.GetString(10), reader.GetString(11)), reader.GetInt32(12), reader.GetInt64(13)));
+        return AsPage(groups);
+    }
+
+    private static string FilterWarnings(SqliteCommand command, AuditWarningFilter? filter)
+    {
+        if (filter is null) return "";
+        var where = "";
+        if (filter.Rule is not null) { where += " AND w.rule = $rule"; Add(command, "$rule", filter.Rule); }
+        if (filter.Role is not null || filter.ExactGroup) { where += " AND e.role IS $role"; Add(command, "$role", filter.Role); }
+        if (filter.ExactGroup) { where += " AND e.client IS $client"; Add(command, "$client", filter.Client?.ToString()); }
+        if (filter.SinceNs is { } since) { where += " AND e.time_ns >= $since"; Add(command, "$since", since); }
+        return where;
+    }
+
     private const string WarningRows = """
         SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, w.rule, w.reason
+        """;
+    private const string WarningTarget = """
         FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
         """;
 
@@ -249,7 +293,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             while (await reader.ReadAsync(ct))
                 buckets[reader.GetInt32(0)] = new(reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5));
 
-        command.CommandText = WarningRows + """
+        command.CommandText = WarningRows + " " + WarningTarget + """
              AND e.time_ns >= $start AND e.time_ns < $end
              ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
             """;
