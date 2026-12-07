@@ -63,6 +63,25 @@ def health(pg, loki, statistics=None):
             (statistics is None or coverage.get("fullStatistics") == statistics))
 
 
+def blocked_loki_read():
+    data = json.loads(web("/health/sources"))
+    loki = data["loki"]
+    # A stopped endpoint can fail immediately or time out. Other incomplete reads do not prove this outage.
+    reasons = {"unavailable": "чтение не удалось", "incomplete": "исчерпан лимит времени чтения"}
+    if (data["postgres"]["status"] == "available" and (data.get("postgresCoverage") or {}).get("fullStatistics")
+            and loki["lastSuccess"] and (reason := reasons.get(loki["status"]))
+            and re.match(rf"^Заблокирован интервал Loki \[\d+, \d+\) нс Unix: {reason}\. Позиция чтения не изменена\.",
+                         loki["detail"] or "")):
+        return loki
+    return None
+
+
+def overview_cursor(overview):
+    match = re.search(r'Позиция чтения Loki: <time datetime="([^"]+)"', overview)
+    assert match, "Overview did not expose the last successful Loki cursor"
+    return match[1]
+
+
 def activate(database="demo", role="demo_observer", password="demo-observer", host="postgres"):
     match = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', web("/Settings"))
     assert match, "Razor antiforgery token absent"
@@ -220,7 +239,7 @@ def main():
         event_link = href(rows[0])
         assert event_link and re.fullmatch(r"/History\?id=[0-9A-F]{64}", event_link)
         event = html.unescape(web(event_link))
-        assert "Это не права на момент события" in event and "<strong>demo_limited</strong>" in event
+        assert 'id="role-context">Роль и права в текущем каталоге' in event and "<strong>demo_limited</strong>" in event
         assert re.search(r'/Privileges\?role=\d+#object-acl', event), "Missing current catalog link"
         for route in ("/", "/Sessions", "/Privileges", "/History", "/Warnings", "/Settings"):
             web(route)
@@ -245,12 +264,13 @@ def main():
     activate()
     wait_for("original profile restored", lambda: health("available", "available", True))
     def limited_session_history():
-        rows = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History")), re.S)
+        rows = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History?routine=true")), re.S)
         return all(any(label in row and "demo_limited" in row for row in rows)
                    for label in ("Подключение", "Завершение сеанса", "Ошибка входа"))
     wait_for("connection, disconnect and invalid login history", limited_session_history)
     wait_for("disconnection belongs to the previously active session", lambda: "Завершение сеанса" in html.unescape(web(session_link)))
-    wait_for("configured address warning", lambda: "unknown-address" in web("/Warnings"))
+    wait_for("configured address warning",
+             lambda: "<code>unknown-address</code>" in web("/Warnings?rule=unknown-address&view=all"))
     print("PASS invalid/empty/superuser form rejected; limited/full profile and connection history; address rule", flush=True)
 
     privileges = html.unescape(web("/Privileges"))
@@ -285,7 +305,8 @@ def main():
     overview = html.unescape(web("/?range=6h"))
     assert '<time ' in overview and "Интервал 30 мин" in overview and 'from=now-6h&to=now' in overview
     counts = [int(value) for value in re.findall(r'data-count="(\d+)"', overview)]
-    assert len(counts) == 5 and min(counts) > 0, counts
+    assert len(counts) == 6 and min(counts) > 0, counts
+    assert re.search(r'Подозрительные SQL-события</span><strong data-count="[1-9]\d*"', overview)
     assert SCHEMA + ".evidence" in overview and re.search(r'/History\?id=[0-9A-F]{64}', overview)
     ranking = overview.split('aria-labelledby="top-roles"', 1)[1].split("</table>", 1)[0]
     admin_counts = re.search(r'>demo_admin</th><td>(\d+)</td><td>(\d+)</td><td>(\d+)</td>', ranking)
@@ -307,15 +328,33 @@ def main():
     wait_for("restored database", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
     print("PASS second database cannot see first database's snapshot, history or warnings", flush=True)
 
+    overview_route = "/?range=6h"
+    cursor_before_stop = overview_cursor(html.unescape(web(overview_route)))
+    history_marker = SCHEMA + ".evidence"
+    history_route = href(object_row(web("/History"), history_marker))
+    assert history_route and history_route.startswith("/History?id="), "No known history event before stopping Loki"
     compose("stop", "loki")
-    wait_for("Loki unavailable with PostgreSQL fresh", lambda: health("available", "unavailable", True))
-    assert "Показаны только уже сохранённые" in html.unescape(web("/History"))
-    outage_overview = html.unescape(web("/"))
-    assert "Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные." in outage_overview
-    assert "Заблокирован интервал Loki" in outage_overview and 'data-count=' in outage_overview
-    psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
-    compose("start", "loki")
-    wait_for("recovery and backlog", lambda: health("available", "available", True) and SCHEMA + ".backlog" in web("/History"))
+    try:
+        blocked = wait_for("Loki unavailable or read timed out while PostgreSQL is available", blocked_loki_read)
+        outage_history = html.unescape(web(history_route))
+        assert "Показаны только уже сохранённые" in outage_history and object_row(outage_history, history_marker)
+        outage_overview = html.unescape(web(overview_route))
+        assert "Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные." in outage_overview
+        assert re.search(r'<h3>Loki</h3><span class="badge (?:danger|pending)">(?:Недоступен|Чтение неполное)</span>', outage_overview)
+        assert "Заблокирован интервал Loki" in outage_overview and 'data-count=' in outage_overview
+        cursor_blocked = overview_cursor(outage_overview)
+        # A final successful poll can commit between the pre-stop request and the actual stop.
+        assert cursor_blocked >= cursor_before_stop
+        psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
+        assert SCHEMA + ".backlog" not in web("/History")
+        assert overview_cursor(html.unescape(web(overview_route))) == cursor_blocked
+        still_blocked = blocked_loki_read()
+        assert still_blocked and still_blocked["lastSuccess"] == blocked["lastSuccess"]
+    finally:
+        compose("start", "loki")
+    wait_for("recovery, cursor advance and backlog", lambda: health("available", "available", True)
+             and SCHEMA + ".backlog" in web("/History")
+             and overview_cursor(html.unescape(web(overview_route))) > cursor_blocked)
     print("PASS independent Loki outage and catch-up of a fixture created during outage", flush=True)
 
     compose("stop", "postgres")

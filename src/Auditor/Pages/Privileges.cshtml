@@ -2,9 +2,7 @@
 @model PrivilegesModel
 @{ ViewData["Title"] = "Права"; }
 <div class="page-heading">
-    <div class="eyebrow">Каталог · PostgreSQL</div>
     <h1>Права и роли</h1>
-    <p>Роли и членство — кластер; ACL объектов — только подключённая БД. Показаны объектные ACL и источники, не полный доступ к данным: RLS, права столбцов, последовательности, функции, сочетание со схемными правами и переходы SET ROLE не вычисляются.</p>
 </div>
 @if (Model.View.Snapshot is { Privileges: { } rights } snapshot)
 {
@@ -13,11 +11,11 @@
     <nav class="pager" aria-label="Перейти к разделу">
         <a href="#sensitive">Чувствительные таблицы</a><a href="#roles">Роли</a><a href="#membership">Членство</a><a href="#object-acl">Объекты и ACL</a><a href="#default-acl">Будущие объекты</a>
     </nav>
+    <p class="section-intro">Роли и членство — по кластеру; ACL объектов — по выбранной базе.</p>
     <p class="table-hint">На узком экране таблицы можно прокручивать вправо.</p>
     <section class="section-block" aria-labelledby="sensitive">
         <h2 id="sensitive">SUPERUSER и чувствительные таблицы</h2>
         <p><strong>SUPERUSER в кластере:</strong> @string.Join(", ", rights.Roles.Where(role => role.Superuser).Select(role => role.Name).DefaultIfEmpty("не обнаружены"))</p>
-        <p class="section-intro">Перечень задаёт оператор для этой БД. Показаны поддерживаемые права существующих объектов, в том числе для групповых ролей без LOGIN; это не проверка возможности выполнить конкретный запрос.</p>
         @if (Model.SensitiveTables.Count == 0) { <p class="surface empty-state">Список чувствительных таблиц для этой БД не настроен.</p> }
         @foreach (var (key, index) in Model.SensitiveTables.Select((key, index) => (key, index)))
         {
@@ -59,7 +57,6 @@
     </section>
     <section class="section-block" aria-labelledby="membership">
         <h2 id="membership">Членство</h2>
-        <p class="section-intro">При расчёте наследования используются параметры связи INHERIT, а не наличие членства или атрибут роли по умолчанию.</p>
         <div class="table" tabindex="0" role="region" aria-labelledby="membership"><table class="medium-table">
         <thead><tr><th scope="col">Участник</th><th scope="col">Член роли</th><th scope="col">Выдал</th><th scope="col">INHERIT</th><th scope="col">SET</th><th scope="col">ADMIN</th></tr></thead>
         <tbody>@foreach (var member in rights.Memberships)
@@ -120,7 +117,6 @@
     </section>
     <section class="section-block" aria-labelledby="default-acl">
         <h2 id="default-acl">Настройки для будущих объектов</h2>
-        <p class="section-intro">Настройки ALTER DEFAULT PRIVILEGES отделены от ACL существующих объектов.</p>
         @if (rights.FutureGrants.Count == 0) { <p class="surface empty-state">Настроек нет.</p> }
         else
         {

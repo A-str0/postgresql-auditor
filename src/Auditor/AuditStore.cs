@@ -19,7 +19,7 @@ public sealed record AuditWarningGroup(AuditWarning Latest, int Count, long Firs
     public DateTimeOffset FirstOccurredAt => DateTimeOffset.UnixEpoch.AddTicks(FirstTimestampNs / 100);
 }
 
-public sealed record AuditWarningFilter(string? Rule = null, string? Role = null, IPAddress? Client = null, long? SinceNs = null, bool ExactGroup = false);
+public sealed record AuditWarningFilter(string? Rule = null, string? Role = null, IPAddress? Client = null, long? SinceNs = null, bool ExactGroup = false, long? UntilNs = null, string? Query = null, bool Focus = false);
 
 internal sealed record AuditHistoryCursor(long NextNs, long? LastRejectedAuditNs);
 
@@ -206,7 +206,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     public async Task<AuditPage<AuditEvent>> ReadEventsAsync(string scope, string database, string? id, CancellationToken ct,
-        int page = 1, string? sessionKey = null, AuditEventKind? kind = null)
+        int page = 1, string? sessionKey = null, AuditEventKind? kind = null, bool hideRoutine = false)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
@@ -217,6 +217,12 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         if (id is not null) { command.CommandText += " AND id = $id"; Add(command, "$id", id); }
         if (sessionKey is not null) { command.CommandText += " AND session_key = $session"; Add(command, "$session", sessionKey); }
         if (kind is not null) { command.CommandText += " AND kind = $kind"; Add(command, "$kind", (int)kind.Value); }
+        if (hideRoutine && id is null && sessionKey is null && kind is null)
+        {
+            command.CommandText += " AND kind NOT IN ($connect, $disconnect)";
+            Add(command, "$connect", (int)AuditEventKind.Connection);
+            Add(command, "$disconnect", (int)AuditEventKind.Disconnection);
+        }
         command.CommandText += " ORDER BY time_ns DESC, id DESC LIMIT $limit OFFSET $offset";
         Add(command, "$scope", scope); Add(command, "$database", database);
         AddPage<AuditEvent>(command, id is null ? page : 1);
@@ -269,6 +275,27 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         if (filter.Role is not null || filter.ExactGroup) { where += " AND e.role IS $role"; Add(command, "$role", filter.Role); }
         if (filter.ExactGroup) { where += " AND e.client IS $client"; Add(command, "$client", filter.Client?.ToString()); }
         if (filter.SinceNs is { } since) { where += " AND e.time_ns >= $since"; Add(command, "$since", since); }
+        if (filter.UntilNs is { } until) { where += " AND e.time_ns < $until"; Add(command, "$until", until); }
+        if (!string.IsNullOrEmpty(filter.Query))
+        {
+            // SQLite's built-in case conversion does not cover Cyrillic.
+            command.Connection!.CreateFunction<string?, string>("audit_fold", text => text?.ToUpperInvariant() ?? "", isDeterministic: true);
+            Add(command, "$query", filter.Query.ToUpperInvariant());
+            Add(command, "$matchedRules", JsonSerializer.Serialize(AuditRules.Catalog
+                .Where(rule => rule.Label.Contains(filter.Query, StringComparison.OrdinalIgnoreCase)).Select(rule => rule.Code)));
+            where += """
+                 AND (instr(audit_fold(w.rule), $query) > 0 OR w.rule IN (SELECT value FROM json_each($matchedRules))
+                      OR instr(audit_fold(w.reason), $query) > 0 OR instr(audit_fold(e.role), $query) > 0
+                      OR instr(audit_fold(e.client), $query) > 0 OR instr(audit_fold(e.command), $query) > 0
+                      OR instr(audit_fold(e.object_name), $query) > 0 OR instr(audit_fold(e.application_name), $query) > 0)
+                """;
+        }
+        if (filter.Focus)
+        {
+            where += " AND NOT (w.rule = $addressRule AND e.kind = $successfulConnection)";
+            Add(command, "$addressRule", AuditRules.UnknownAddress);
+            Add(command, "$successfulConnection", (int)AuditEventKind.Connection);
+        }
         return where;
     }
 
@@ -308,6 +335,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             SELECT (e.time_ns - $start) / $width AS bucket,
                    sum(e.kind = $connection), sum(e.kind = $disconnection),
                    sum(e.kind = $loginFailure), sum(e.kind = $statement),
+                   sum(e.kind = $statement AND EXISTS (SELECT 1 FROM warnings WHERE event_id = e.id)),
                    sum((SELECT count(*) FROM warnings WHERE event_id = e.id))
             FROM events e WHERE e.source_key = $scope AND e.database_name = $database
                 AND e.time_ns >= $start AND e.time_ns < $end
@@ -316,9 +344,9 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         var buckets = new AuditBucket[AuditDashboardWindow.BucketCount];
         await using (var reader = await command.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
-                buckets[reader.GetInt32(0)] = new(reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5));
+                buckets[reader.GetInt32(0)] = new(reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6));
 
-        command.CommandText = WarningRows + " " + WarningTarget + """
+        command.CommandText = WarningRows + " " + WarningTarget + FilterWarnings(command, new(Focus: true)) + """
              AND e.time_ns >= $start AND e.time_ns < $end
              ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
             """;

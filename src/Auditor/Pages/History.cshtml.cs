@@ -16,8 +16,9 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
     public DateTimeOffset? PrivilegesReadAt { get; private set; }
     public bool PrivilegesStale { get; private set; }
     public AuditEventKind? Kind { get; private set; }
+    public bool IncludeRoutine { get; private set; }
 
-    public async Task OnGetAsync(string? id, string? session, int? kind, int? p, CancellationToken ct)
+    public async Task OnGetAsync(string? id, string? session, int? kind, int? p, bool routine, CancellationToken ct)
     {
         var view = state.Current;
         Source = view.Loki;
@@ -25,12 +26,13 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
         Database = lease.Profile.Database;
         EventId = id;
         SessionKey = session;
+        IncludeRoutine = routine;
         Kind = id is null && kind is { } value && Enum.IsDefined((AuditEventKind)value) ? (AuditEventKind)value : null;
         PageNumber = id is not null ? 1 : Math.Max(1, p ?? 1);
         if ((id is not null && !IsKey(id)) || (session is not null && !IsKey(session))) return;
         try
         {
-            var result = await store.ReadEventsAsync(loki.HistoryKey(lease.Profile), lease.Profile.Database, id, ct, PageNumber, session, Kind);
+            var result = await store.ReadEventsAsync(loki.HistoryKey(lease.Profile), lease.Profile.Database, id, ct, PageNumber, session, Kind, hideRoutine: !IncludeRoutine);
             var current = state.Current;
             if (lease == current.Lease)
             {

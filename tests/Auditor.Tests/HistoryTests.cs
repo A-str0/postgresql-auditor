@@ -162,6 +162,7 @@ public sealed class HistoryTests : IDisposable
         var poller = Poll(store, new LokiClient(http, "fixture"));
         var blocked = await poller.RunOnceAsync(None);
         Assert.Equal("incomplete", blocked.Status);
+        Assert.Contains("исчерпан лимит времени чтения. Позиция чтения не изменена.", blocked.Detail);
         Assert.Contains("меньшее окно", blocked.Detail);
         Assert.Equal(Now - 8, await store.ReadCursorAsync("scope", None));
         Assert.True((await poller.RunOnceAsync(None)).CatchingUp);

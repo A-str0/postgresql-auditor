@@ -2,32 +2,51 @@
 @model WarningsModel
 @{ ViewData["Title"] = "Предупреждения"; }
 <div class="page-heading">
-    <div class="eyebrow">Правила аудита · SQLite</div>
     <h1>@(Model.Evidence ? "События группы предупреждений" : "Предупреждения")</h1>
-    <p>Предупреждение объясняет срабатывание правила, но не доказывает атаку, выполнение операции или коммит. Отсутствие предупреждения не означает, что действие безопасно.</p>
 </div>
-<p class="section-intro">Контроль адресов: <strong>@(Model.AddressConfigurationInvalid ? "выключен — ошибка списка доверенных адресов" : Model.AddressCheckEnabled ? "включён" : "выключен — список доверенных адресов не задан")</strong>.</p>
+@if (Model.AddressConfigurationInvalid) { <p class="notice">Контроль адресов выключен: проверьте список доверенных IP.</p> }
+else if (!Model.AddressCheckEnabled) { <p class="section-intro">Контроль адресов выключен: список доверенных IP не задан.</p> }
 @if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null || IndexModel.IsStale(source, DateTimeOffset.UtcNow)))
 {
     <p class="notice">Loki: @(source.Status == "available" && IndexModel.IsStale(source, DateTimeOffset.UtcNow) ? "чтение устарело" : IndexModel.Status(source.Status)). @source.Detail Показаны только уже сохранённые предупреждения.</p>
 }
 @if (Model.Database is { } database)
 {
-    <p class="section-intro">База: <strong>@database</strong> · Новые записи первыми</p>
+    <p class="section-intro">База: <strong>@database</strong></p>
     @if (Model.Evidence)
     {
-        <p class="section-intro"><a asp-page="/Warnings" asp-route-since="@Model.Since">К списку групп</a> · <code>@Model.Rule</code> · Роль: @(Model.Role ?? "неизвестна") · Клиент: @(Model.Client ?? "не указан")</p>
+        <p class="section-intro"><a asp-page="/Warnings" asp-all-route-data="Model.Routes(back: true)">К списку групп</a> · <code>@Model.GroupRule</code> · Роль: @(Model.GroupRole ?? "неизвестна") · Клиент: @(Model.GroupClient ?? "не указан")</p>
+        <p class="section-intro">События по фильтрам списка@(Model.Search is not null ? $": «{Model.Search}»" : "").</p>
     }
     else
     {
-        <p class="section-intro">Повторы одного правила для той же роли и IP-адреса объединены в пределах профиля. Можно открыть все сохранённые события группы.</p>
-        <form method="get" class="filter-bar">
-            <div><label for="rule">Код правила</label><input id="rule" name="rule" value="@Model.Rule" /></div>
-            <div><label for="role">Роль</label><input id="role" name="role" value="@Model.Role" /></div>
-            <div><label for="since">Начиная с (UTC)</label><input id="since" type="datetime-local" name="since" value="@Model.Since" /></div>
+        <form method="get" class="filter-bar warning-filters" role="search" aria-label="Поиск предупреждений">
+            <div class="warning-search"><label for="q">Поиск</label><input id="q" name="q" type="search" value="@Model.Search" maxlength="@WarningsModel.SearchLimit" placeholder="Роль, объект, IP или правило" spellcheck="false" /></div>
+            <div><label for="period">Период</label><select id="period" name="period">
+                <option value="all" selected="@(Model.Period is null && Model.Since is null)">Всё время</option>
+                <option value="1h" selected="@(Model.Period == "1h")">Последний час</option>
+                <option value="24h" selected="@(Model.Period == "24h")">Последние 24 ч</option>
+                <option value="7d" selected="@(Model.Period == "7d")">Последние 7 дней</option>
+                @if (Model.Since is not null) { <option value="since" selected>С @Model.Since.Replace('T', ' ') UTC</option> }
+            </select></div>
+            <div><label for="rule">Правило</label><select id="rule" name="rule">
+                <option value="" selected="@(Model.Rule is null)">Все правила</option>
+                @foreach (var rule in AuditRules.Catalog)
+                {
+                    <option value="@rule.Code" selected="@(Model.Rule == rule.Code)">@rule.Label</option>
+                }
+                @if (Model.Rule is { } code && !AuditRules.Catalog.Any(rule => rule.Code == code)) { <option value="@code" selected>@code</option> }
+            </select></div>
+            <div><label for="view">Показать</label><select id="view" name="view">
+                <option value="focus" selected="@Model.Focus">Без успешных входов вне списка IP</option>
+                <option value="all" selected="@(!Model.Focus)">Все предупреждения</option>
+            </select></div>
+            @if (Model.Role is not null) { <input type="hidden" name="role" value="@Model.Role" /> }
+            @if (Model.Since is not null) { <input type="hidden" name="since" value="@Model.Since" /> }
             <button type="submit">Применить</button>
-            <a asp-page="/Warnings">Сбросить</a>
+            <a class="button secondary" asp-page="/Warnings">Сбросить</a>
         </form>
+        @if (Model.Role is not null) { <p class="section-intro">Роль: <strong>@Model.Role</strong></p> }
     }
     @if (Model.Error is null)
     {

@@ -2,9 +2,7 @@
 @model SessionsModel
 @{ ViewData["Title"] = "Сессии"; }
 <div class="page-heading">
-    <div class="eyebrow">Моментальный снимок · PostgreSQL</div>
     <h1>Сессии</h1>
-    <p>Клиентские сеансы, видимые наблюдателю. Короткие соединения могут попасть только в журнал. Ссылка на историю появляется при подтверждённой связи с событием выбранной базы.</p>
 </div>
 @if (Model.View.Snapshot is { } snapshot)
 {

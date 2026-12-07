@@ -4,7 +4,7 @@ using Microsoft.AspNetCore.WebUtilities;
 namespace Auditor.Pages;
 
 public sealed record OverviewRange(string Key, string Label, TimeSpan Duration, string BucketLabel);
-public sealed record OverviewSeries(string Label, string Color, IReadOnlyList<int> Values)
+public sealed record OverviewSeries(string Label, string Color, IReadOnlyList<int> Values, string? Unit = null)
 {
     public int Total => Values.Sum();
     public int Peak => Values.Max();
@@ -56,7 +56,10 @@ public sealed class IndexModel(ProfileState state, AuditorOptions options, Audit
                 new("Завершения сеансов", "blue", result.Buckets.Select(bucket => bucket.Disconnections).ToArray()),
                 new("Ошибки входа", "red", result.Buckets.Select(bucket => bucket.LoginFailures).ToArray()),
                 new("Действия pgAudit", "violet", result.Buckets.Select(bucket => bucket.Statements).ToArray()),
-                new("Предупреждения", "amber", result.Buckets.Select(bucket => bucket.Warnings).ToArray())
+                new("Подозрительные SQL-события", "amber", result.Buckets.Select(bucket => bucket.SuspiciousSqlEvents).ToArray(),
+                    "Сохранённые SQL-события хотя бы с одним предупреждением; входы и сеансы не учитываются. Не подтверждает нарушение или результат операции."),
+                new("Предупреждения", "amber", result.Buckets.Select(bucket => bucket.Warnings).ToArray(),
+                    "Все сохранённые срабатывания правил, включая входы. Одно событие может дать несколько срабатываний.")
             ];
         }
         catch (Exception) when (!ct.IsCancellationRequested) { HistoryError = "Локальное хранилище недоступно."; }

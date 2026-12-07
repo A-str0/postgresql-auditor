@@ -6,7 +6,6 @@
 }
 <section class="page-heading overview-heading" aria-labelledby="overview-title">
     <div>
-        <div class="eyebrow">Оперативный мониторинг</div>
         <h1 id="overview-title">Обзор аудита</h1>
         @if (Model.View.Lease is { Profile: var profile })
         {
@@ -24,7 +23,7 @@
             <a class="button secondary" href="@grafana" target="_blank" rel="noopener noreferrer">Открыть Grafana <span aria-hidden="true">↗</span><span class="sr-only"> (новая вкладка)</span></a>
         }
     </div>
-    <p class="snapshot-time">Страница сформирована <time datetime="@Model.Window.End.ToString("O")">@Model.Window.End.ToString("dd.MM.yyyy HH:mm:ss") UTC</time>. Данные не обновляются автоматически.</p>
+    <p class="snapshot-time">Страница сформирована <time datetime="@Model.Window.End.ToString("O")">@Model.Window.End.ToString("dd.MM.yyyy HH:mm:ss") UTC</time>.</p>
 </section>
 
 <section aria-labelledby="sources-title" class="section-block">
@@ -58,7 +57,10 @@
             {
                 var sessions = snapshot.Sessions.Where(session => session.Database == Model.View.Lease?.Profile.Database).ToArray();
                 <p class="session-value"><strong>@sessions.Count(session => session.State == "active")</strong> <span>выполняют запрос · @sessions.Length подключено</span></p>
-                <p class="source-detail">@(!Model.PostgresFresh ? "Последний снимок устарел. " : "Моментальный снимок. ")@(!snapshot.Coverage.FullStatistics ? "Видимость ограничена." : "")</p>
+                @if (!Model.PostgresFresh || !snapshot.Coverage.FullStatistics)
+                {
+                    <p class="source-detail">@(!Model.PostgresFresh ? "Последний снимок устарел. " : "")@(!snapshot.Coverage.FullStatistics ? "Видимость ограничена." : "")</p>
+                }
             }
             else
             {
@@ -71,7 +73,6 @@
 <section aria-labelledby="activity-title" class="section-block">
     <div class="section-heading history-heading">
         <div>
-            <div class="eyebrow">Сохранённые данные · SQLite</div>
             <h2 id="activity-title">Активность за период</h2>
         </div>
         <nav class="range-selector" aria-label="Период истории">
@@ -98,7 +99,7 @@
     {
         @if (dashboard.CollectedThrough is { } through)
         {
-            <p class="history-meta">Позиция чтения Loki: <time datetime="@through.ToString("O")">@through.ToString("dd.MM HH:mm:ss") UTC</time>. Это время Loki, а не гарантия полноты событий PostgreSQL.</p>
+            <p class="history-meta">Позиция чтения Loki: <time datetime="@through.ToString("O")">@through.ToString("dd.MM HH:mm:ss") UTC</time>.</p>
         }
         @if (Model.HistoryDelayed)
         {
@@ -111,11 +112,12 @@
             @foreach (var (series, index) in Model.Series.Select((series, index) => (series, index)))
             {
                 var chartId = $"metric-{index}";
+                var chartDescription = series.Unit is null ? $"{chartId}-summary" : $"{chartId}-summary {chartId}-unit";
                 <figure class="surface chart @series.Color">
                     <figcaption><span class="metric-label" id="@chartId">@series.Label</span><strong data-count="@series.Total">@series.Total.ToString("N0", numbers)</strong></figcaption>
                     <div class="plot">
                         <div class="plot-axis" aria-hidden="true"><span>@Math.Max(series.Peak, 1)</span><span>0</span></div>
-                        <svg viewBox="0 0 240 62" preserveAspectRatio="none" role="img" aria-labelledby="@chartId" aria-describedby="@(chartId)-summary">
+                        <svg viewBox="0 0 240 62" preserveAspectRatio="none" role="img" aria-labelledby="@chartId" aria-describedby="@chartDescription">
                             <line x1="0" y1="1" x2="240" y2="1" class="plot-gridline" />
                             <line x1="0" y1="61" x2="240" y2="61" class="plot-gridline" />
                             @for (var i = 0; i < series.Values.Count; i++)
@@ -129,6 +131,10 @@
                     </div>
                     <div class="plot-time" aria-hidden="true"><span>@Model.Window.Start.ToString("HH:mm")</span><span>@Model.Window.End.ToString("HH:mm")</span></div>
                     <p class="plot-summary" id="@(chartId)-summary">@(series.Total == 0 ? "Нет сохранённых записей" : $"Пик: {series.Peak} за {Model.Range.BucketLabel}")</p>
+                    @if (series.Unit is { } unit)
+                    {
+                        <p class="history-meta" id="@(chartId)-unit">@unit</p>
+                    }
                 </figure>
             }
             </div>
@@ -150,13 +156,13 @@
         }
         else
         {
-            <div class="surface empty-state"><strong>Нет сохранённых событий за этот период</strong><p>Это не подтверждает отсутствие активности в PostgreSQL. Попробуйте выбрать другой период.</p></div>
+            <div class="surface empty-state"><strong>Нет сохранённых событий за этот период</strong><p>Попробуйте выбрать другой период.</p></div>
         }
     }
     @if (Model.Dashboard is { } roleDashboard)
     {
         <h3 id="top-roles">Топ ролей по DDL/DML · @Model.Range.Label</h3>
-        <p class="section-intro" id="top-roles-unit">До 10 ролей подключения по сумме сохранённых записей pgAudit классов DDL и WRITE за выбранный период. Это не число SQL-операторов: одна операция может дать записи для нескольких объектов. Записи без роли или сохранённого класса не учитываются.</p>
+        <p class="section-intro" id="top-roles-unit">Сохранённые записи pgAudit классов DDL и WRITE, не число SQL-операторов.</p>
         @if (roleDashboard.TopRoles.Count > 0)
         {
             <div class="table" role="region" aria-labelledby="top-roles" aria-describedby="top-roles-unit" tabindex="0"><table>
@@ -169,14 +175,14 @@
         }
         else { <p class="surface empty-state">Нет подходящих сохранённых записей за этот период.</p> }
     }
-    <p class="retention-note">Только записи активного профиля, сохранённые Auditor. Лимит SQLite для всех профилей: до @Model.Retention.MaxAgeDays дн. и до @Model.Retention.MaxEvents.ToString("N0", numbers) событий. Сбор мог начаться позже начала периода; предупреждения считаются по правилам, а не по событиям.</p>
 </section>
 
 <section aria-labelledby="recent-title" class="section-block">
     <div class="section-heading">
         <h2 id="recent-title">Недавние предупреждения</h2>
-        <a asp-page="/Warnings">Все предупреждения <span aria-hidden="true">→</span></a>
+        <a asp-page="/Warnings" asp-route-view="all">Все предупреждения <span aria-hidden="true">→</span></a>
     </div>
+    <p class="section-intro">Без успешных входов с IP вне списка доверенных.</p>
     @if (Model.Dashboard?.RecentWarnings is { Count: > 0 } warnings)
     {
         <ul class="surface warning-list">
@@ -185,7 +191,7 @@
             var item = warning.Event;
             <li>
                 <time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("dd.MM HH:mm:ss") UTC</time>
-                <div><strong>@warning.Reason</strong><div class="warning-context"><code>@warning.Rule</code> <span>@item.Role @item.Command @item.ObjectName</span></div></div>
+                <div><strong>@warning.Reason</strong><div class="warning-context"><code>@warning.Rule</code> <span>@item.KindLabel · @item.Role @item.Command @item.ObjectName</span></div></div>
                 <a asp-page="/History" asp-route-id="@item.Id">Событие <span class="sr-only">@item.KindLabel от @item.OccurredAt.ToString("u")</span><span aria-hidden="true">→</span></a>
             </li>
         }
@@ -193,13 +199,14 @@
     }
     else
     {
-        <div class="surface empty-state"><p>@(Model.Dashboard?.CollectedThrough is null ? "Нельзя проверить предупреждения без подтверждённой истории." : "Нет сохранённых предупреждений за выбранный период.")</p></div>
+        <div class="surface empty-state"><p>@(Model.Dashboard?.CollectedThrough is null ? "Нельзя проверить предупреждения без подтверждённой истории." : "Нет предупреждений этого вида за выбранный период.")</p></div>
     }
 </section>
 
 <details class="surface disclosure section-block">
     <summary>Покрытие и ограничения наблюдения</summary>
     <div class="coverage-detail">
+        <p>Пустой график не доказывает отсутствие активности. Позиция чтения Loki не гарантирует полноту событий PostgreSQL. Лимит хранения для всех профилей: до @Model.Retention.MaxAgeDays дн. и до @Model.Retention.MaxEvents.ToString("N0", numbers) событий.</p>
         <p>Статистика других сеансов: @(Model.View.Snapshot?.Coverage.FullStatistics == true ? "роль статистики и track_activities наблюдаются" : "расширенный доступ не подтверждён").</p>
         <p>Настройки журналирования: @(Model.View.Snapshot?.Coverage.AuditSettingsObserved == true ? "наблюдаются jsonlog, pgAudit и настройки событий подключений" : "не подтверждены для наблюдателя"). Даже подтверждённые настройки не доказывают полноту доставки.</p>
         <p>Grafana, если настроена, показывает строки Loki независимо от SQLite; набор БД, времена записи и числа могут отличаться. Снимки и история показаны отдельно: совпадения PID недостаточно для связи.</p>

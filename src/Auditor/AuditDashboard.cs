@@ -20,7 +20,7 @@ public sealed record AuditDashboardWindow
     internal static long Nanoseconds(DateTimeOffset time) => checked((time.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100);
 }
 
-public readonly record struct AuditBucket(int Connections, int Disconnections, int LoginFailures, int Statements, int Warnings);
+public readonly record struct AuditBucket(int Connections, int Disconnections, int LoginFailures, int Statements, int SuspiciousSqlEvents, int Warnings);
 
 public sealed record AuditRoleActivity(string Role, int DdlRecords, int WriteRecords)
 {

@@ -2,9 +2,7 @@
 @model HistoryModel
 @{ ViewData["Title"] = "История"; }
 <div class="page-heading">
-    <div class="eyebrow">Журнал · Loki → SQLite</div>
     <h1>@(Model.EventId is not null ? "Событие аудита" : Model.SessionKey is not null ? "История сеанса" : "История событий")</h1>
-    <p>Зарегистрированное событие не подтверждает успешное выполнение или коммит. Текст SQL и параметры здесь не хранятся. История сеанса связана со снимком только по подтверждённому идентификатору. application_name задаётся клиентом и служит только меткой, не удостоверением личности.</p>
 </div>
 @if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null || IndexModel.IsStale(source, DateTimeOffset.UtcNow)))
 {
@@ -15,20 +13,25 @@ else if (Model.Database is { } database)
 {
     <div class="section-heading">
         <p class="section-intro">База: <strong>@database</strong> · Новые записи первыми</p>
-        @if (Model.EventId is not null || Model.SessionKey is not null) { <a asp-page="/History">Все события <span aria-hidden="true">→</span></a> }
+        @if (Model.EventId is not null || Model.SessionKey is not null) { <a asp-page="/History">К списку событий <span aria-hidden="true">→</span></a> }
     </div>
     @if (Model.EventId is null)
     {
         <form method="get" class="filter-bar" aria-label="Фильтр истории">
             @if (Model.SessionKey is not null) { <input type="hidden" name="session" value="@Model.SessionKey"> }
             <div><label for="kind">Тип события</label><select name="kind" id="kind">
-                <option value="" selected="@(Model.Kind is null)">Все события</option>
+                <option value="" selected="@(Model.Kind is null)">Любой тип</option>
                 @foreach (var kind in Enum.GetValues<AuditEventKind>())
                 {
                     <option value="@((int)kind)" selected="@(Model.Kind == kind)">@AuditEvent.Label(kind)</option>
                 }
             </select></div>
+            @if (Model.IncludeRoutine) { <input type="hidden" name="routine" value="true" /> }
             <button type="submit" class="secondary">Применить</button>
+            @if (Model.SessionKey is null && Model.Kind is null)
+            {
+                <a class="button secondary" asp-page="/History" asp-route-routine="@(Model.IncludeRoutine ? null : "true")">@(Model.IncludeRoutine ? "Скрыть подключения и завершения" : "Показать подключения и завершения")</a>
+            }
         </form>
     }
     @if (Model.Events.Count == 0) { <p class="surface empty-state">Сохранённых записей для этого выбора нет.</p> }
@@ -49,7 +52,7 @@ else if (Model.Database is { } database)
     {
         <section class="section-block" aria-labelledby="role-context">
             <h2 id="role-context">Роль и права в текущем каталоге</h2>
-            <p class="section-intro">Сопоставление по имени роли подключения, не по идентификатору. Это не права на момент события и не эффективная роль SQL (SET ROLE).</p>
+            <p class="section-intro">По имени роли подключения. Права на момент события неизвестны.</p>
             @if (Model.PrivilegesReadAt is { } readAt)
             {
                 <p>Последний снимок: <time datetime="@readAt.ToString("O")">@readAt.ToString("u")</time>@(Model.PrivilegesStale ? " · Снимок устарел." : "")</p>
@@ -66,9 +69,9 @@ else if (Model.Database is { } database)
     {
         var kindKey = Model.Kind is { } kind ? (int?)kind : null;
         <nav class="pager" aria-label="Страницы истории">
-            @if (Model.PageNumber > 1) { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber - 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" rel="prev">Назад</a> }
+            @if (Model.PageNumber > 1) { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber - 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" asp-route-routine="@(Model.IncludeRoutine ? "true" : null)" rel="prev">Назад</a> }
             <span>Страница @Model.PageNumber</span>
-            @if (Model.HasNext) { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber + 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" rel="next">Далее</a> }
+            @if (Model.HasNext) { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber + 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" asp-route-routine="@(Model.IncludeRoutine ? "true" : null)" rel="next">Далее</a> }
         </nav>
     }
 }
