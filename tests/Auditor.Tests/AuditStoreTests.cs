@@ -91,6 +91,34 @@ public sealed class AuditStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task TopRolesCountRetainedPgAuditRecordsNotWarningsOrStatements()
+    {
+        var clock = new TestClock();
+        var window = new AuditDashboardWindow(clock.Now, TimeSpan.FromHours(1));
+        var start = TimestampNs(window.Start);
+        var end = TimestampNs(window.End);
+        var store = new AuditStore(path, clock: clock);
+        NormalizedAuditRecord Event(int id, long time, string? role, string? auditClass, string db = "demo",
+            AuditEventKind kind = AuditEventKind.Statement)
+        {
+            var record = Record(id, time, database: db, kind: kind);
+            return record with { Event = record.Event with { Role = role, PgAuditClass = auditClass } };
+        }
+        await store.SaveBatchAsync("target", end, [
+            Event(1, start, "bob", "DDL"), Event(2, end - 1, "bob", "WRITE"), Event(3, end - 1, "bob", "WRITE"),
+            Event(4, end - 1, "alice", "WRITE"), Event(5, end - 1, "charlie", "DDL"),
+            Event(6, start - 1, "wrong", "DDL"), Event(7, end, "wrong", "DDL"),
+            Event(8, end - 1, "wrong", "DDL", db: "other"), Event(9, end - 1, null, "WRITE"),
+            Event(10, end - 1, "wrong", "ROLE"), Event(11, end - 1, "legacy", null),
+            Event(12, end - 1, "wrong", "WRITE", kind: AuditEventKind.Connection),
+        ], None);
+        await store.SaveBatchAsync("other-source", end, [Event(13, end - 1, "wrong", "WRITE")], None);
+
+        var result = await store.ReadDashboardAsync("target", "demo", window, None);
+        Assert.Equal(new AuditRoleActivity[] { new("bob", 1, 2), new("alice", 0, 1), new("charlie", 1, 0) }, result.TopRoles);
+    }
+
+    [Fact]
     public async Task ReadDashboardDistinguishesUnconfirmedAndRetainedEmptyHistory()
     {
         var clock = new TestClock();

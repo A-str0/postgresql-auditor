@@ -4,7 +4,7 @@
 <div class="page-heading">
     <div class="eyebrow">Журнал · Loki → SQLite</div>
     <h1>@(Model.EventId is not null ? "Событие аудита" : Model.SessionKey is not null ? "История сеанса" : "История событий")</h1>
-    <p>Зарегистрированное событие не подтверждает успешное выполнение или коммит. Текст SQL и параметры здесь не хранятся. История сеанса связана со снимком только по подтверждённому идентификатору.</p>
+    <p>Зарегистрированное событие не подтверждает успешное выполнение или коммит. Текст SQL и параметры здесь не хранятся. История сеанса связана со снимком только по подтверждённому идентификатору. application_name задаётся клиентом и служит только меткой, не удостоверением личности.</p>
 </div>
 @if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null || IndexModel.IsStale(source, DateTimeOffset.UtcNow)))
 {
@@ -36,14 +36,31 @@ else if (Model.Database is { } database)
     {
         <p class="table-hint" id="history-scroll">На узком экране таблицу можно прокрутить вправо.</p>
         <div class="table" tabindex="0" role="region" aria-label="Записи аудита" aria-describedby="history-scroll"><table class="wide-table">
-        <thead><tr><th scope="col">Время (UTC)</th><th scope="col">Тип</th><th scope="col">Роль</th><th scope="col">Клиент</th><th scope="col">Сеанс журнала</th><th scope="col">Команда</th><th scope="col">Объект</th><th scope="col">Разбор</th></tr></thead>
+        <thead><tr><th scope="col">Время (UTC)</th><th scope="col">Тип</th><th scope="col">Роль</th><th scope="col">Клиент</th><th scope="col">application_name</th><th scope="col">Сеанс журнала</th><th scope="col">Команда</th><th scope="col">Объект</th><th scope="col">Разбор</th></tr></thead>
         <tbody>@foreach (var item in Model.Events)
         {
             <tr><th scope="row" class="date-cell">
                 @if (Model.EventId is null) { <a asp-page="/History" asp-route-id="@item.Id"><time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("dd.MM HH:mm:ss")</time></a> }
                 else { <time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("u")</time> }
-            </th><td>@item.KindLabel</td><td class="identifier">@(item.Role ?? "—")</td><td>@(item.Client?.ToString() ?? "—")</td><td class="identifier">@(item.SessionId ?? "—")</td><td>@(item.Command ?? "—")</td><td>@(item.ObjectName ?? "—")</td><td>@(item.Classification == "unclassified" ? "Не классифицировано полностью" : item.Classification == "classified" ? "Поддерживаемая форма" : "—")</td></tr>
+            </th><td>@item.KindLabel</td><td class="identifier">@(item.Role ?? "—")</td><td>@(item.Client?.ToString() ?? "—")</td><td class="identifier">@(item.ApplicationName ?? "—")</td><td class="identifier">@(item.SessionId ?? "—")</td><td>@(item.Command ?? "—")</td><td>@(item.ObjectName ?? "—")</td><td>@(item.Classification == "unclassified" ? "Не классифицировано полностью" : item.Classification == "classified" ? "Поддерживаемая форма" : "—")</td></tr>
         }</tbody></table></div>
+    }
+    @if (Model.EventId is not null && Model.Events.Count > 0)
+    {
+        <section class="section-block" aria-labelledby="role-context">
+            <h2 id="role-context">Роль и права в текущем каталоге</h2>
+            <p class="section-intro">Сопоставление по имени роли подключения, не по идентификатору. Это не права на момент события и не эффективная роль SQL (SET ROLE).</p>
+            @if (Model.PrivilegesReadAt is { } readAt)
+            {
+                <p>Последний снимок: <time datetime="@readAt.ToString("O")">@readAt.ToString("u")</time>@(Model.PrivilegesStale ? " · Снимок устарел." : "")</p>
+                @if (Model.CurrentRole is { } role)
+                {
+                    <p><strong>@role.Name</strong> · LOGIN: @(role.CanLogin ? "Да" : "Нет") · SUPERUSER: @(role.Superuser ? "Да" : "Нет") · <a asp-page="/Privileges" asp-route-role="@role.Oid" asp-fragment="object-acl">Текущие объектные права и источники</a></p>
+                }
+                else { <p>Имя из события не найдено в снимке.</p> }
+            }
+            else { <p>Нет имени роли в записи или снимок каталога ещё не получен.</p> }
+        </section>
     }
     @if (Model.EventId is null && (Model.PageNumber > 1 || Model.HasNext))
     {

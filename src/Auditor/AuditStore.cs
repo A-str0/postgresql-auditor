@@ -323,8 +323,19 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
              ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
             """;
         var recent = await ReadWarningRowsAsync(command, ct);
+        command.CommandText = """
+            SELECT role, sum(pgaudit_class = 'DDL'), sum(pgaudit_class = 'WRITE')
+            FROM events WHERE source_key = $scope AND database_name = $database
+              AND time_ns >= $start AND time_ns < $end AND kind = $statement
+              AND role IS NOT NULL AND pgaudit_class IN ('DDL', 'WRITE')
+            GROUP BY role ORDER BY count(*) DESC, role LIMIT 10
+            """;
+        var topRoles = new List<AuditRoleActivity>();
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                topRoles.Add(new(reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2)));
         transaction.Commit();
-        return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent);
+        return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent, topRoles);
     }
 
     public async Task<IReadOnlySet<string>> FindSessionsAsync(string scope, string database, IReadOnlyList<string> keys, CancellationToken ct)
