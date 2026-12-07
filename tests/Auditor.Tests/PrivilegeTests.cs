@@ -6,13 +6,14 @@ public sealed class DemoPostgresFactAttribute : FactAttribute
     public DemoPostgresFactAttribute()
     {
         if (Environment.GetEnvironmentVariable("AUDITOR_TEST_DEMO") != "1")
-            Skip = "Set AUDITOR_TEST_DEMO=1 with the disposable Compose PostgreSQL on 127.0.0.1:15432.";
+            Skip = "Set AUDITOR_TEST_DEMO=1 with disposable Compose PostgreSQL on 127.0.0.1 and DEMO_POSTGRES_PORT (default 15432).";
     }
 }
 
 public sealed class PrivilegeTests
 {
-    private static readonly ConnectionProfile Profile = new("127.0.0.1", 15432, "demo", "demo_observer", "demo-observer");
+    private static readonly ConnectionProfile Profile = new("127.0.0.1",
+        int.Parse(Environment.GetEnvironmentVariable("DEMO_POSTGRES_PORT") ?? "15432"), "demo", "demo_observer", "demo-observer");
     private static readonly CancellationToken None = CancellationToken.None;
     private static PrivilegeSource Source => new(new PostgresSource(SslMode.Disable));
 
@@ -36,7 +37,7 @@ public sealed class PrivilegeTests
     public async Task MatchesPostgresForSupportedPrivileges()
     {
         var snapshot = await Source.ReadAsync(Profile, None);
-        await using var connection = new NpgsqlConnection("Host=127.0.0.1;Port=15432;Database=demo;Username=demo_observer;Password=demo-observer;SSL Mode=Disable;GSS Encryption Mode=Disable;Options=-c default_transaction_read_only=on");
+        await using var connection = new NpgsqlConnection($"Host=127.0.0.1;Port={Profile.Port};Database=demo;Username=demo_observer;Password=demo-observer;SSL Mode=Disable;GSS Encryption Mode=Disable;Options=-c default_transaction_read_only=on");
         await connection.OpenAsync();
         var roles = snapshot.Roles.Where(r => r.Name is "demo_direct" or "demo_nested" or "demo_noinherit" or "demo_public_only" or "demo_admin" or "demo_parent" or "pg_read_all_data" or "pg_write_all_data" or "pg_maintain").ToArray();
         Assert.Equal(9, roles.Length);

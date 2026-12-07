@@ -2,17 +2,23 @@
 @model SessionsModel
 @{ ViewData["Title"] = "Сессии"; }
 <h1>Сессии</h1>
-<p>Клиентские сеансы кластера, доступные наблюдателю. Короткие соединения могут попасть только в журнал.</p>
+<p>Клиентские сеансы кластера, доступные наблюдателю. Ссылка на историю появляется, только если найдена запись этого сеанса для выбранной БД. Короткие соединения могут попасть только в журнал.</p>
 @if (Model.View.Snapshot is { } snapshot)
 {
     <p>Снимок: @snapshot.ReadAt.ToString("u").</p>
     @if (Model.View.Postgres.Status != "available") { <p class="notice">Снимок устарел: PostgreSQL недоступен.</p> }
     @if (!snapshot.Coverage.FullStatistics) { <p class="notice">Расширенная статистика не подтверждена. Часть полей или строк может быть недоступна.</p> }
     <div class="table"><table>
-    <thead><tr><th>PID</th><th>Начало (UTC)</th><th>Роль</th><th>БД</th><th>Клиент</th><th>Состояние</th><th>Активность</th></tr></thead>
+    <thead><tr><th>PID</th><th>Начало (UTC)</th><th>Роль</th><th>БД</th><th>Клиент</th><th>Состояние</th><th>Активность</th><th>История</th></tr></thead>
     <tbody>@foreach (var row in snapshot.Sessions)
     {
-        <tr><td>@row.Pid</td><td>@row.StartedAt.ToString("u")</td><td>@row.Role</td><td>@row.Database</td><td>@row.Client</td><td>@row.State</td><td>@row.Activity</td></tr>
+        <tr><td>@row.Pid</td><td>@row.StartedAt.ToString("u")</td><td>@row.Role</td><td>@row.Database</td><td>@row.Client</td><td>@row.State</td><td>@row.Activity</td><td>
+            @if (Model.HistoryLinks.TryGetValue(row.Pid, out var session))
+            {
+                <a asp-page="/History" asp-route-session="@session">События сеанса</a>
+            }
+            else { <text>—</text> }
+        </td></tr>
     }</tbody></table></div>
     @if (snapshot.Sessions.Count == 0) { <p>Видимых сеансов нет.</p> }
 }

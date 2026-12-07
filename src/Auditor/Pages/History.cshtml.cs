@@ -9,21 +9,28 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
     public string? Database { get; private set; }
     public string? Error { get; private set; }
     public string? EventId { get; private set; }
+    public string? SessionKey { get; private set; }
+    public int PageNumber { get; private set; }
+    public bool HasNext { get; private set; }
 
-    public async Task OnGetAsync(string? id, CancellationToken ct)
+    public async Task OnGetAsync(string? id, string? session, int? p, CancellationToken ct)
     {
         var view = state.Current;
         Source = view.Loki;
         if (view.Lease is not { } lease || options.Loki is not { } loki || !loki.Matches(lease.Profile)) return;
         Database = lease.Profile.Database;
         EventId = id;
-        if (id is not null && (id.Length != 64 || !id.All(char.IsAsciiHexDigit))) return;
+        SessionKey = session;
+        PageNumber = id is not null ? 1 : Math.Max(1, p ?? 1);
+        if ((id is not null && !IsKey(id)) || (session is not null && !IsKey(session))) return;
         try
         {
-            var events = await store.ReadEventsAsync(loki.HistoryKey(lease.Profile), lease.Profile.Database, id, ct);
-            if (lease == state.Current.Lease) Events = events;
+            var result = await store.ReadEventsAsync(loki.HistoryKey(lease.Profile), lease.Profile.Database, id, ct, PageNumber, session);
+            if (lease == state.Current.Lease) (Events, HasNext) = result;
             else { Database = null; Error = "Профиль изменился. Обновите страницу."; }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { Error = "Локальное хранилище недоступно."; }
     }
+
+    private static bool IsKey(string key) => key.Length == 64 && key.All(char.IsAsciiHexDigit);
 }

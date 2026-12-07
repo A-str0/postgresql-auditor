@@ -4,7 +4,11 @@ using Npgsql;
 namespace Auditor;
 
 public sealed record SessionSnapshot(int Pid, DateTimeOffset StartedAt, string? Role, string? Database,
-    IPAddress? Client, string? State, string Activity);
+    IPAddress? Client, string? State, string Activity)
+{
+    public string? HistoryKey(string scope) => PostgresSessionId.Format(Pid, StartedAt) is { } id
+        ? PostgresSessionId.HistoryKey(scope, id) : null;
+}
 public sealed record PostgresCoverage(bool FullStatistics)
 {
     public bool? AuditSettingsObserved { get; init; }

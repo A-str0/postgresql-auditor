@@ -7,6 +7,7 @@ public enum AuditEventKind { Connection = 1, Disconnection, LoginFailure, Statem
 public sealed record AuditEvent(string Id, long TimestampNs, AuditEventKind Kind, string? Role, string Database,
     IPAddress? Client, string? SessionId, string? Command, string? ObjectName, string? Classification)
 {
+    public string? SessionKey { get; init; }
     public DateTimeOffset OccurredAt => DateTimeOffset.UnixEpoch.AddTicks(TimestampNs / 100);
     public string KindLabel => Kind switch
     {
@@ -19,4 +20,7 @@ public sealed record AuditEvent(string Id, long TimestampNs, AuditEventKind Kind
 
 // This type is short-lived input for normalization and rules; the store accepts AuditEvent instead.
 public sealed record AuditEventContext(string Identity, long TimestampNs, AuditEventKind Kind, string? Role, string Database,
-    IPAddress? Client, string? SessionId, string? Command, string? ObjectName, string? Sql);
+    IPAddress? Client, string? SessionId, string? Command, string? ObjectName, string? Sql)
+{
+    public string? VerifiedSessionId { get; init; }
+}

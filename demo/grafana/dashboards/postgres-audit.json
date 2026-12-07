@@ -1,0 +1,120 @@
+{
+  "uid": "postgres-audit-demo",
+  "title": "PostgreSQL Audit Demo",
+  "description": "Synthetic PostgreSQL JSON logs from Loki. The Auditor application keeps its own normalized history and warning rules.",
+  "tags": [
+    "postgresql",
+    "audit",
+    "demo"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Connections and disconnections",
+      "description": "Successful authorization and session end messages; receipt alone is not successful login.",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "demo-loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "showTime": true,
+        "enableLogDetails": true,
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "demo-loki"
+          },
+          "expr": "{job=\"postgres-audit\",source=\"demo\"} | json | __error__=\"\" | message=~\"^(connection authorized:|disconnection:).*\"",
+          "queryType": "range",
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Authentication failures",
+      "description": "Failed PostgreSQL authentication or authorization (SQLSTATE 28P01 / 28000).",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "demo-loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "options": {
+        "showTime": true,
+        "enableLogDetails": true,
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "demo-loki"
+          },
+          "expr": "{job=\"postgres-audit\",source=\"demo\"} | json | __error__=\"\" | error_severity=\"FATAL\" | state_code=~\"28P01|28000\"",
+          "queryType": "range",
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "pgAudit statements",
+      "description": "Recorded pgAudit actions, not proof of success or commit. Raw entries can contain SQL and literals.",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "demo-loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "options": {
+        "showTime": true,
+        "enableLogDetails": true,
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "demo-loki"
+          },
+          "expr": "{job=\"postgres-audit\",source=\"demo\"} | json | __error__=\"\" | message=~\"^AUDIT: .*\"",
+          "queryType": "range",
+          "editorMode": "code"
+        }
+      ]
+    }
+  ]
+}

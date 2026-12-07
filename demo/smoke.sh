@@ -6,9 +6,9 @@ if [[ ${DEMO_ISOLATED:-0} == 1 ]]; then compose+=(-f demo/compose.isolated.yml);
 if (( $# > 1 )) || [[ ${1:-} != '' && $1 != --full ]]; then echo "Usage: $0 [--full]" >&2; exit 2; fi
 export NO_PROXY="127.0.0.1,localhost,${NO_PROXY:-}"
 export no_proxy="$NO_PROXY"
-auditor=http://127.0.0.1:18080
-loki=http://127.0.0.1:13100
-grafana=http://127.0.0.1:13000
+auditor=http://127.0.0.1:${DEMO_AUDITOR_PORT:-18080}
+loki=http://127.0.0.1:${DEMO_LOKI_PORT:-13100}
+grafana=http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}
 wait_for() {
   local title=$1; shift
   local deadline=$((SECONDS + ${SMOKE_TIMEOUT:-90}))
@@ -36,7 +36,9 @@ grafana_event() {
 wait_for 'marker in PostgreSQL → Alloy → Loki' loki_event
 get -u admin:demo-grafana "$grafana/api/datasources/uid/demo-loki" | grep -q '"type":"loki"'
 wait_for 'same marker in Grafana datasource (Explore backend)' grafana_event
+grafana_dashboard() { get -u admin:demo-grafana "$grafana/api/dashboards/uid/postgres-audit-demo" >/dev/null 2>&1; }
+wait_for 'provisioned PostgreSQL Audit Demo dashboard' grafana_dashboard
 auditor_event() { get "$auditor/History" 2>/dev/null | grep -F "$marker" >/dev/null; }
 wait_for 'same marker in normalized Auditor history' auditor_event
-printf 'PASS PostgreSQL → Alloy → Loki → Grafana and Auditor history (%s)\n' "$marker"
+printf 'PASS PostgreSQL → Alloy → Loki → Grafana and Auditor history; dashboard provisioned (%s)\n' "$marker"
 if [[ ${1:-} == --full ]]; then python3 demo/acceptance.py; fi

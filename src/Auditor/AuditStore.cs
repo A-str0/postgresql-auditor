@@ -1,10 +1,28 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace Auditor;
 
-public sealed class AuditStore(string path)
+public sealed record AuditRetention(int MaxAgeDays, int MaxEvents)
 {
+    public static AuditRetention Default { get; } = new(30, 100_000);
+}
+
+public sealed record AuditPage<T>(IReadOnlyList<T> Items, bool HasNext)
+{
+    public const int Size = 50;
+}
+
+public sealed class AuditStore(string path, AuditRetention? retention = null, TimeProvider? clock = null)
+{
+    private readonly AuditRetention limits = ValidateRetention(retention ?? AuditRetention.Default);
+    private readonly TimeProvider timeProvider = clock ?? TimeProvider.System;
+
+    private static AuditRetention ValidateRetention(AuditRetention limits) =>
+        limits is { MaxAgeDays: >= 1 and <= 365, MaxEvents: >= 1 and <= 1_000_000 }
+            ? limits : throw new ArgumentOutOfRangeException(nameof(limits), "Retention requires 1–365 days and 1–1000000 events.");
+
     private readonly string fullPath = Path.GetFullPath(path);
     private readonly SemaphoreSlim initialize = new(1);
     private volatile bool initialized;
@@ -27,8 +45,11 @@ public sealed class AuditStore(string path)
                     if (!initialized)
                     {
                         using var command = connection.CreateCommand();
+                        command.CommandText = "PRAGMA journal_mode=WAL";
+                        await command.ExecuteNonQueryAsync(ct);
+                        using var transaction = connection.BeginTransaction();
+                        command.Transaction = transaction;
                         command.CommandText = """
-                            PRAGMA journal_mode=WAL;
                             CREATE TABLE IF NOT EXISTS cursors (source_key TEXT PRIMARY KEY, next_ns INTEGER NOT NULL);
                             CREATE TABLE IF NOT EXISTS events (
                                 id TEXT PRIMARY KEY, source_key TEXT NOT NULL, time_ns INTEGER NOT NULL, kind INTEGER NOT NULL,
@@ -41,6 +62,19 @@ public sealed class AuditStore(string path)
                             CREATE INDEX IF NOT EXISTS events_target_time ON events (source_key, database_name, time_ns DESC, id DESC);
                             """;
                         await command.ExecuteNonQueryAsync(ct);
+                        command.CommandText = "SELECT count(*) FROM pragma_table_info('events') WHERE name = 'session_key'";
+                        if ((long)(await command.ExecuteScalarAsync(ct))! == 0)
+                        {
+                            command.CommandText = "ALTER TABLE events ADD COLUMN session_key TEXT";
+                            await command.ExecuteNonQueryAsync(ct);
+                        }
+                        command.CommandText = """
+                            CREATE INDEX IF NOT EXISTS events_target_session ON events (source_key, database_name, session_key, time_ns DESC, id DESC)
+                                WHERE session_key IS NOT NULL;
+                            CREATE INDEX IF NOT EXISTS events_retention_order ON events (time_ns DESC, id DESC);
+                            """;
+                        await command.ExecuteNonQueryAsync(ct);
+                        transaction.Commit();
                         initialized = true;
                     }
                 }
@@ -74,18 +108,19 @@ public sealed class AuditStore(string path)
             var warningReason = Add(warning, "$reason", null);
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT INTO events (id, source_key, time_ns, kind, role, database_name, client, session_id, command, object_name, classification)
-                VALUES ($id, $scope, $time, $kind, $role, $database, $client, $session, $command, $object, $classification)
-                ON CONFLICT(id) DO NOTHING
+                INSERT INTO events (id, source_key, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, session_key)
+                VALUES ($id, $scope, $time, $kind, $role, $database, $client, $session, $command, $object, $classification, $sessionKey)
+                ON CONFLICT(id) DO UPDATE SET session_key = excluded.session_key
+                WHERE events.session_key IS NULL AND excluded.session_key IS NOT NULL
                 """;
             Add(command, "$scope", scope);
-            var names = new[] { "$id", "$time", "$kind", "$role", "$database", "$client", "$session", "$command", "$object", "$classification" };
+            var names = new[] { "$id", "$time", "$kind", "$role", "$database", "$client", "$session", "$command", "$object", "$classification", "$sessionKey" };
             var values = names.Select(name => Add(command, name, null)).ToArray();
             foreach (var record in events)
             {
                 ct.ThrowIfCancellationRequested();
                 var item = record.Event;
-                object?[] row = [item.Id, item.TimestampNs, (int)item.Kind, item.Role, item.Database, item.Client?.ToString(), item.SessionId, item.Command, item.ObjectName, item.Classification];
+                object?[] row = [item.Id, item.TimestampNs, (int)item.Kind, item.Role, item.Database, item.Client?.ToString(), item.SessionId, item.Command, item.ObjectName, item.Classification, item.SessionKey];
                 for (var i = 0; i < row.Length; i++) values[i].Value = row[i] ?? DBNull.Value;
                 await command.ExecuteNonQueryAsync(ct);
                 eventId.Value = item.Id;
@@ -108,41 +143,102 @@ public sealed class AuditStore(string path)
             Add(command, "$cursor", cursor);
             await command.ExecuteNonQueryAsync(ct);
         }
+        await PruneAsync(connection, transaction, ct);
         ct.ThrowIfCancellationRequested();
         transaction.Commit();
     }
 
-    public async Task<IReadOnlyList<AuditEvent>> ReadEventsAsync(string scope, string database, string? id, CancellationToken ct)
+    public async Task PruneAsync(CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var transaction = connection.BeginTransaction();
+        await PruneAsync(connection, transaction, ct);
+        ct.ThrowIfCancellationRequested();
+        transaction.Commit();
+    }
+
+    private async Task PruneAsync(SqliteConnection connection, SqliteTransaction transaction, CancellationToken ct)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            DELETE FROM events WHERE time_ns < $cutoff;
+            DELETE FROM events WHERE (time_ns, id) < (
+                SELECT time_ns, id FROM events ORDER BY time_ns DESC, id DESC LIMIT 1 OFFSET $last
+            );
+            """;
+        var cutoff = timeProvider.GetUtcNow().AddDays(-limits.MaxAgeDays);
+        Add(command, "$cutoff", (cutoff.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100);
+        Add(command, "$last", limits.MaxEvents - 1);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<AuditPage<AuditEvent>> ReadEventsAsync(string scope, string database, string? id, CancellationToken ct,
+        int page = 1, string? sessionKey = null)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification
-            FROM events WHERE source_key = $scope AND database_name = $database AND ($id IS NULL OR id = $id)
-            ORDER BY time_ns DESC, id DESC LIMIT 200
+            FROM events WHERE source_key = $scope AND database_name = $database
             """;
-        Add(command, "$scope", scope); Add(command, "$database", database); Add(command, "$id", id);
+        if (id is not null) { command.CommandText += " AND id = $id"; Add(command, "$id", id); }
+        if (sessionKey is not null) { command.CommandText += " AND session_key = $session"; Add(command, "$session", sessionKey); }
+        command.CommandText += " ORDER BY time_ns DESC, id DESC LIMIT $limit OFFSET $offset";
+        Add(command, "$scope", scope); Add(command, "$database", database);
+        AddPage<AuditEvent>(command, id is null ? page : 1);
         var events = new List<AuditEvent>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
             events.Add(ReadEvent(reader));
-        return events;
+        return AsPage(events);
     }
 
-    public async Task<IReadOnlyList<AuditWarning>> ReadWarningsAsync(string scope, string database, CancellationToken ct)
+    public async Task<AuditPage<AuditWarning>> ReadWarningsAsync(string scope, string database, CancellationToken ct, int page = 1)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, w.rule, w.reason
             FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
-            ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 200
+            ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT $limit OFFSET $offset
             """;
         Add(command, "$scope", scope); Add(command, "$database", database);
+        AddPage<AuditWarning>(command, page);
         var warnings = new List<AuditWarning>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) warnings.Add(new(ReadEvent(reader), reader.GetString(10), reader.GetString(11)));
-        return warnings;
+        return AsPage(warnings);
+    }
+
+    public async Task<IReadOnlySet<string>> FindSessionsAsync(string scope, string database, IReadOnlyList<string> keys, CancellationToken ct)
+    {
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        if (keys.Count == 0) return found;
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT k.value FROM json_each($keys) k WHERE EXISTS (
+                SELECT 1 FROM events WHERE source_key = $scope AND database_name = $database AND session_key = k.value
+            )
+            """;
+        Add(command, "$scope", scope); Add(command, "$database", database); Add(command, "$keys", JsonSerializer.Serialize(keys));
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) found.Add(reader.GetString(0));
+        return found;
+    }
+
+    private static void AddPage<T>(SqliteCommand command, int page)
+    {
+        Add(command, "$limit", AuditPage<T>.Size + 1);
+        Add(command, "$offset", (Math.Max(1, page) - 1L) * AuditPage<T>.Size);
+    }
+
+    private static AuditPage<T> AsPage<T>(List<T> rows)
+    {
+        var hasNext = rows.Count > AuditPage<T>.Size;
+        if (hasNext) rows.RemoveAt(rows.Count - 1);
+        return new(rows, hasNext);
     }
 
     private static AuditEvent ReadEvent(SqliteDataReader reader) => new(reader.GetString(0), reader.GetInt64(1), (AuditEventKind)reader.GetInt32(2),

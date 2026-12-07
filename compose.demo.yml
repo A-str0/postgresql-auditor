@@ -19,6 +19,8 @@ services:
       - -c
       - lc_messages=C
       - -c
+      - log_timezone=UTC
+      - -c
       - log_directory=/var/log/postgresql/audit
       - -c
       - log_filename=postgres-%Y%m%d%H%M%S.log
@@ -41,7 +43,7 @@ services:
       - -c
       - pgaudit.log_relation=on
     ports:
-      - '127.0.0.1:15432:5432'
+      - '127.0.0.1:${DEMO_POSTGRES_PORT:-15432}:5432'
     volumes:
       - pgdata:/var/lib/postgresql
       - pglogs:/var/log/postgresql/audit
@@ -64,7 +66,7 @@ services:
       - ./demo/loki/config.yml:/etc/loki/local-config.yaml:ro
       - loki:/loki
     ports:
-      - '127.0.0.1:13100:3100'
+      - '127.0.0.1:${DEMO_LOKI_PORT:-13100}:3100'
   grafana:
     image: grafana/grafana:13.0.1
     environment:
@@ -75,8 +77,10 @@ services:
       GF_PLUGINS_PREINSTALL_DISABLED: 'true'
     volumes:
       - ./demo/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./demo/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./demo/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - '127.0.0.1:13000:3000'
+      - '127.0.0.1:${DEMO_GRAFANA_PORT:-13000}:3000'
   auditor:
     image: postgres-auditor:1.0.0
     build: .
@@ -94,7 +98,7 @@ services:
       Auditor__Loki__PostgresPort: 5432
       Auditor__TrustedAddresses: '127.0.0.1,::1'
     ports:
-      - '127.0.0.1:18080:8080'
+      - '127.0.0.1:${DEMO_AUDITOR_PORT:-18080}:8080'
     volumes:
       - audit:/data
     secrets:

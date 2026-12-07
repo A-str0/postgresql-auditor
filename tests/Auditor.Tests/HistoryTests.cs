@@ -6,7 +6,12 @@ public sealed class HistoryTests : IDisposable
     private static readonly CancellationToken None = CancellationToken.None;
     private const long Now = 1_800_000_000_000_000_000;
     private static readonly HistoryWindow Window = new(10, 2, 0, 4, 3, 64);
-    private AuditStore Store => new(path);
+    private AuditStore Store => new(path, clock: new FixtureClock());
+
+    private sealed class FixtureClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+    }
 
     [Fact]
     public void ParsesConnectionAndAuditFixtures()
@@ -25,6 +30,23 @@ public sealed class HistoryTests : IDisposable
         Assert.Null(PostgresLogParser.Parse(entry with { Line = """{"dbname":"demo","message":"arbitrary server log"}""" }));
     }
 
+    [Theory]
+    [InlineData("6b16add0.117", "2026-12-07 13:00:00 UTC", 279, true)]
+    [InlineData("6b16add0.117", "2026-12-07 13:00:01 UTC", 279, false)]
+    [InlineData("6b16add0.117", "2026-12-07 13:00:00 UTC", 280, false)]
+    [InlineData("6b16add0.117", null, 279, false)]
+    public void OnlyVerifiedPostgresSessionIdsCorrelate(string id, string? start, int pid, bool correlates)
+    {
+        var entry = Entry(Now, 1) with { Line = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            dbname = "demo", session_id = id, session_start = start, pid,
+            backend_type = "client backend", message = "connection authorized: user=observer database=demo"
+        }) };
+        var parsed = PostgresLogParser.Parse(entry)!;
+        Assert.Equal(id, parsed.SessionId);
+        Assert.Equal(correlates ? "6b16add0.117" : null, parsed.VerifiedSessionId);
+    }
+
     [Fact]
     public async Task EmptyWindowIsAvailable()
     {
@@ -32,7 +54,7 @@ public sealed class HistoryTests : IDisposable
         var result = await Poll(store, new Logs([])).RunOnceAsync(None);
         Assert.Equal("available", result.Status);
         Assert.Equal(Now, await store.ReadCursorAsync("scope", None));
-        Assert.Empty(await store.ReadEventsAsync("scope", "demo", null, None));
+        Assert.Empty((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
     }
 
     [Fact]
@@ -41,7 +63,7 @@ public sealed class HistoryTests : IDisposable
         var store = Store;
         var result = await Poll(store, new Logs([Entry(Now - 4, 1), Entry(Now - 3, 2), Entry(Now - 2, 3)])).RunOnceAsync(None);
         Assert.Equal("available", result.Status);
-        Assert.Equal(3, (await store.ReadEventsAsync("scope", "demo", null, None)).Count);
+        Assert.Equal(3, (await store.ReadEventsAsync("scope", "demo", null, None)).Items.Count);
     }
 
     [Fact]
@@ -53,7 +75,7 @@ public sealed class HistoryTests : IDisposable
         var result = await Poll(store, logs).RunOnceAsync(None);
         Assert.Equal("unavailable", result.Status);
         Assert.Equal(Now - 4, await store.ReadCursorAsync("scope", None));
-        Assert.Empty(await store.ReadEventsAsync("scope", "demo", null, None));
+        Assert.Empty((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
     }
 
     [Fact]
@@ -63,7 +85,7 @@ public sealed class HistoryTests : IDisposable
         var result = await Poll(store, new Logs([Entry(Now - 1, 1), Entry(Now - 1, 2), Entry(Now - 1, 3)])).RunOnceAsync(None);
         Assert.Equal("incomplete", result.Status);
         Assert.Null(await store.ReadCursorAsync("scope", None));
-        Assert.Empty(await store.ReadEventsAsync("scope", "demo", null, None));
+        Assert.Empty((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
     }
 
     [Fact]
@@ -72,7 +94,7 @@ public sealed class HistoryTests : IDisposable
         await Poll(Store, new Logs([Entry(Now - 1, 1)])).RunOnceAsync(None);
         // A collector can resend the same PostgreSQL session/log-line with a new Loki timestamp.
         await Poll(Store, new Logs([Entry(Now, 1)]), now: Now + 1).RunOnceAsync(None);
-        Assert.Single(await Store.ReadEventsAsync("scope", "demo", null, None));
+        Assert.Single((await Store.ReadEventsAsync("scope", "demo", null, None)).Items);
         Assert.Equal(Now + 1, await Store.ReadCursorAsync("scope", None));
     }
 
@@ -82,11 +104,11 @@ public sealed class HistoryTests : IDisposable
         var logs = new Logs([Entry(Now - 3, 1), Entry(Now - 2, 2, "other")]);
         await Poll(Store, logs).RunOnceAsync(None);
         await Poll(Store, logs, "other-source").RunOnceAsync(None);
-        Assert.Single(await Store.ReadEventsAsync("scope", "demo", null, None));
-        Assert.Empty(await Store.ReadEventsAsync("scope", "other", null, None));
-        Assert.Empty(await Store.ReadEventsAsync("unknown-source", "demo", null, None));
-        Assert.NotEqual((await Store.ReadEventsAsync("scope", "demo", null, None))[0].Id,
-            (await Store.ReadEventsAsync("other-source", "demo", null, None))[0].Id);
+        Assert.Single((await Store.ReadEventsAsync("scope", "demo", null, None)).Items);
+        Assert.Empty((await Store.ReadEventsAsync("scope", "other", null, None)).Items);
+        Assert.Empty((await Store.ReadEventsAsync("unknown-source", "demo", null, None)).Items);
+        Assert.NotEqual((await Store.ReadEventsAsync("scope", "demo", null, None)).Items[0].Id,
+            (await Store.ReadEventsAsync("other-source", "demo", null, None)).Items[0].Id);
     }
 
     [Fact]
@@ -99,10 +121,10 @@ public sealed class HistoryTests : IDisposable
         };
         await Poll(Store, new Logs([source])).RunOnceAsync(None);
         await Poll(Store, new Logs([source with { TimestampNs = Now }]), now: Now + 1).RunOnceAsync(None);
-        var warning = Assert.Single(await Store.ReadWarningsAsync("scope", "demo", None));
+        var warning = Assert.Single((await Store.ReadWarningsAsync("scope", "demo", None)).Items);
         Assert.Equal("wide-update", warning.Rule);
-        Assert.Equal(warning.Event.Id, Assert.Single(await Store.ReadEventsAsync("scope", "demo", warning.Event.Id, None)).Id);
-        Assert.Empty(await Store.ReadWarningsAsync("scope", "other", None));
+        Assert.Equal(warning.Event.Id, Assert.Single((await Store.ReadEventsAsync("scope", "demo", warning.Event.Id, None)).Items).Id);
+        Assert.Empty((await Store.ReadWarningsAsync("scope", "other", None)).Items);
         foreach (var file in new[] { path, path + "-wal" }.Where(File.Exists))
             Assert.DoesNotContain(marker, System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file)), StringComparison.Ordinal);
     }

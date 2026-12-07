@@ -2,7 +2,8 @@
 @model SettingsModel
 @{ ViewData["Title"] = "Настройки"; }
 <h1>Настройки подключения</h1>
-<p>Один активный профиль. Пароль из формы хранится только в памяти процесса. Для удалённой БД используйте проверяемый TLS. Настройка TLS на сервере Auditor: <strong>@Model.Transport</strong>.</p>
+<p>Форма активирует временный профиль только после проверки связи. Профиль и пароль хранятся только в памяти процесса и теряются при перезапуске. Форма не меняет настройки запуска.</p>
+<p>Для запуска без оператора задайте параметры PostgreSQL и путь к файлу секрета в конфигурации Auditor. После перезапуска загружается этот профиль, если он задан. Режим TLS клиента PostgreSQL: <strong>@Model.Transport</strong>.</p>
 @if (Model.Error is not null) { <p class="notice" role="alert">@Model.Error</p> }
 <form method="post">
     <label asp-for="Host">Хост</label><input asp-for="Host" required maxlength="253">

@@ -11,7 +11,7 @@
 @if (Model.Error is not null) { <p class="notice">@Model.Error</p> }
 @if (Model.Database is { } database)
 {
-    <p>База: <strong>@database</strong>. До 200 последних предупреждений.</p>
+    <p>База: <strong>@database</strong>. Сохранённые предупреждения, от новых к старым.</p>
     @if (Model.Warnings.Count == 0) { <p>Сохранённых предупреждений нет.</p> }
     else
     {
@@ -22,5 +22,13 @@
             var item = warning.Event;
             <tr><td>@item.OccurredAt.ToString("u")</td><td><a asp-page="/History" asp-route-id="@item.Id">Loki · @item.KindLabel</a></td><td>@item.Role @item.Client @item.Command @item.ObjectName</td><td><code>@warning.Rule</code></td><td>@warning.Reason</td></tr>
         }</tbody></table></div>
+    }
+    @if (Model.Error is null && (Model.PageNumber > 1 || Model.HasNext))
+    {
+        <nav aria-label="Страницы предупреждений">
+            @if (Model.PageNumber > 1) { <a asp-page="/Warnings" asp-route-p="@(Model.PageNumber - 1)" rel="prev">Назад</a> }
+            <span>Страница @Model.PageNumber</span>
+            @if (Model.HasNext) { <a asp-page="/Warnings" asp-route-p="@(Model.PageNumber + 1)" rel="next">Далее</a> }
+        </nav>
     }
 }

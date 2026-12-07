@@ -25,10 +25,17 @@ public static class PostgresLogParser
                 root.TryGetProperty("line_num", out var lineNumber) && lineNumber.ValueKind == JsonValueKind.Number && lineNumber.TryGetInt64(out var line) && line > 0
                 ? FormattableString.Invariant($"session:{start}:{session}:{line}")
                 : FormattableString.Invariant($"line:{timestamp}:{Hash(entry.Line)}");
+            var sessionStart = Get("session_start");
+            if (sessionStart?.EndsWith(" UTC", StringComparison.Ordinal) == true) sessionStart = sessionStart[..^4] + " +00:00";
+            var verifiedSession = session is not null && Get("backend_type") == "client backend" &&
+                root.TryGetProperty("pid", out var processId) && processId.ValueKind == JsonValueKind.Number && processId.TryGetInt32(out var pid) &&
+                DateTimeOffset.TryParseExact(sessionStart, "yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture, DateTimeStyles.None, out var startedAt) &&
+                session == PostgresSessionId.Format(pid, startedAt) ? session : null;
             IPAddress.TryParse(Get("remote_host"), out var client);
             var role = Get("user") is { Length: > 0 and <= 63 } user && !user.Any(char.IsControl) ? user : null;
             AuditEventContext Event(AuditEventKind kind, string? command = null, string? name = null, string? sql = null) =>
-                new(identity, timestamp, kind, role, database, client, session, command, name, sql);
+                new(identity, timestamp, kind, role, database, client, session, command, name, sql)
+                { VerifiedSessionId = kind == AuditEventKind.LoginFailure ? null : verifiedSession };
 
             if (message.StartsWith("connection authorized:", StringComparison.Ordinal)) return Event(AuditEventKind.Connection);
             if (message.StartsWith("disconnection:", StringComparison.Ordinal)) return Event(AuditEventKind.Disconnection);

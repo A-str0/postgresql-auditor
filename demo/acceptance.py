@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the complete acceptance suite against an already started, disposable demo."""
+from base64 import b64encode
 import hashlib
 import html
 import http.cookiejar
@@ -13,12 +14,13 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler
+from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 
 COMPOSE = ["docker", "compose", "-f", "compose.demo.yml"]
 if os.getenv("DEMO_ISOLATED") == "1":
     COMPOSE += ["-f", "demo/compose.isolated.yml"]
-WEB = "http://127.0.0.1:18080"
+WEB = "http://127.0.0.1:" + os.getenv("DEMO_AUDITOR_PORT", "18080")
+GRAFANA = "http://127.0.0.1:" + os.getenv("DEMO_GRAFANA_PORT", "13000")
 HTTP = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
 TIMEOUT = int(os.getenv("SMOKE_TIMEOUT", "90"))
 RUN = str(time.time_ns())
@@ -83,6 +85,61 @@ def object_row(page, identifier):
     return next((row for row in re.findall(r"<tr>.*?</tr>", page, re.S) if identifier in row), "")
 
 
+def href(page, rel=None):
+    tag = next((tag for tag in re.findall(r"<a\s[^>]+>", page) if rel is None or f'rel="{rel}"' in tag), "")
+    return html.unescape(match[1]) if (match := re.search(r'href="([^"]+)"', tag)) else None
+
+
+def grafana(path, data=None):
+    headers = {"Authorization": "Basic " + b64encode(b"admin:demo-grafana").decode(), "Content-Type": "application/json"}
+    with HTTP.open(Request(GRAFANA + path, None if data is None else json.dumps(data).encode(), headers), timeout=8) as response:
+        return json.load(response)
+
+
+def verify_dashboard():
+    rejected = compose("exec", "-T", "-e", "PGPASSWORD=wrong-demo-only", "postgres", "psql", "-Xw", "-h", "127.0.0.1",
+                       "-U", SCHEMA, "-d", "demo", "-c", "SELECT 1", check=False)
+    assert rejected.returncode != 0 and "password authentication failed" in rejected.stderr
+    dashboard = grafana("/api/dashboards/uid/postgres-audit-demo")
+    assert dashboard["meta"]["provisioned"]
+    panels = {panel["title"]: panel["targets"][0] for panel in dashboard["dashboard"]["panels"]}
+    started_ms = str(int(RUN) // 1_000_000 - 3000)
+    for title, evidence in {
+        "Connections and disconnections": "connection authorized:",
+        "Authentication failures": "password authentication failed",
+        "pgAudit statements": "AUDIT: ",
+    }.items():
+        query = dict(panels[title], intervalMs=1000, maxDataPoints=1000, maxLines=1000)
+
+        def marker_in_panel():
+            result = grafana("/api/ds/query", {"from": started_ms, "to": str(time.time_ns() // 1_000_000), "queries": [query]})
+            frames = result["results"][query["refId"]].get("frames", [])
+            return any(SCHEMA in value and evidence in value for frame in frames
+                       for column in frame["data"]["values"] for value in column if isinstance(value, str))
+
+        wait_for(title + " panel returns the synthetic marker", marker_in_panel)
+    print("PASS provisioned Grafana panels return live connection, auth failure and pgAudit markers", flush=True)
+
+
+def verify_pagination():
+    psql(f"CREATE TABLE {SCHEMA}.paged (id integer); INSERT INTO {SCHEMA}.paged VALUES (1)")
+    psql(";".join(f"UPDATE {SCHEMA}.paged SET id={row}" for row in range(60)))
+    for route in ("/History", "/Warnings"):
+        def two_pages():
+            first = web(route)
+            next_page = href(first, rel="next")
+            if not next_page:
+                return False
+            second = web(next_page)
+            first_ids, second_ids = (re.findall(r'/History\?id=([0-9A-F]{64})', page) for page in (first, second))
+            return (next_page == route + "?p=2" and href(second, rel="prev") == route + "?p=1" and
+                    len(first_ids) == 50 and second_ids and not set(first_ids) & set(second_ids) and
+                    (first + second).count(SCHEMA + ".paged") >= 60)
+
+        wait_for(route + " exposes two distinct pages", two_pages)
+    print("PASS History and Warnings expose second pages and working back links", flush=True)
+
+
 def sqlite_evidence(directory):
     file = Path(directory) / "auditor.db"
     compose("cp", "auditor:/data/auditor.db", str(file))
@@ -111,7 +168,12 @@ def main():
     try:
         pid = wait_for("active synthetic session", lambda: psql(
             f"SELECT pid FROM pg_stat_activity WHERE usename='demo_limited' AND application_name='{SCHEMA}'"))
-        wait_for("observed active session", lambda: "demo_limited" in object_row(web("/Sessions"), f"<td>{pid}</td>"))
+        session_link = wait_for("active session has a matching historical connection", lambda: href(
+            object_row(web("/Sessions"), f"<td>{pid}</td>")))
+        linked = html.unescape(web(session_link))
+        rows = re.findall(r"<tbody>(.*?)</tbody>", linked, re.S)
+        assert len(rows) == 1 and "Подключение" in rows[0] and "demo_limited" in rows[0]
+        assert "demo_observer" not in rows[0] and session_link.startswith("/History?session=")
         for route in ("/", "/Sessions", "/Privileges", "/History", "/Warnings", "/Settings"):
             web(route)
         assert pid == psql(f"SELECT pid FROM pg_stat_activity WHERE pid={int(pid)}"), "Observer terminated fixture session"
@@ -139,6 +201,7 @@ def main():
         return all(any(label in row and "demo_limited" in row for row in rows)
                    for label in ("Подключение", "Завершение сеанса", "Ошибка входа"))
     wait_for("connection, disconnect and invalid login history", limited_session_history)
+    wait_for("disconnection belongs to the previously active session", lambda: "Завершение сеанса" in html.unescape(web(session_link)))
     wait_for("configured address warning", lambda: "unknown-address" in web("/Warnings"))
     print("PASS invalid/empty/superuser form rejected; limited/full profile and connection history; address rule", flush=True)
 
@@ -165,6 +228,7 @@ def main():
     activate(database="demo_other")
     wait_for("second database", lambda: health("available", "available", True) and "<strong>demo_other</strong>" in web("/History"))
     assert SCHEMA not in web("/History") and SCHEMA not in web("/Warnings") and SCHEMA not in web("/Privileges")
+    assert "Сохранённых записей для этого выбора нет" in html.unescape(web(session_link))
     activate()
     wait_for("restored database", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
     print("PASS second database cannot see first database's snapshot, history or warnings", flush=True)
@@ -184,6 +248,8 @@ def main():
     wait_for("PostgreSQL recovered", lambda: health("available", "available", True))
     print("PASS PostgreSQL outage keeps prior snapshot visibly stale while Loki remains available", flush=True)
 
+    activate(role="demo_limited", password="demo-limited")
+    wait_for("temporary profile active before restart", lambda: health("available", "available", False))
     with tempfile.TemporaryDirectory() as work:
         compose("stop", "auditor")
         records = sqlite_evidence(work)
@@ -192,13 +258,16 @@ def main():
         assert sum(rule == "drop-or-truncate" for _, _, _, rule, _ in records) == 1
         assert any(obj == SCHEMA + ".backlog" for _, obj, _, _, _ in records)
         compose("start", "auditor")
-        wait_for("Auditor restart and persisted warnings", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
+        wait_for("Auditor restart restores unattended profile and persisted warnings", lambda: health("available", "available", True)
+                 and "(роль demo_observer)" in html.unescape(web("/")) and SCHEMA in web("/Warnings"))
         compose("stop", "auditor")
         assert sqlite_evidence(work) == records, "Replayed overlap changed persisted event/warning rows"
         compose("start", "auditor")
     assert FORM_SECRET not in compose("logs", "--no-color", "auditor").stdout
     wait_for("Auditor ready after evidence capture", lambda: health("available", "available", True))
     print("PASS scoped UPDATE does not warn, wide UPDATE and DROP do; SQLite/log privacy and replay idempotence", flush=True)
+    verify_dashboard()
+    verify_pagination()
     print(f"Full acceptance passed ({SCHEMA}); disposable objects kept for UI inspection.", flush=True)
 
 

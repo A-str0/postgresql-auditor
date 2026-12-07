@@ -2,7 +2,7 @@
 @model HistoryModel
 @{ ViewData["Title"] = "История"; }
 <h1>История</h1>
-<p>Зарегистрированные события не доказывают успешный результат запроса или коммит. Текст SQL и параметры здесь не хранятся. Сеансы из журнала не объединяются со снимком.</p>
+<p>Зарегистрированные события не доказывают успешный результат запроса или коммит. Текст SQL и параметры здесь не хранятся. История сеанса открывается из снимка только при подтверждённом совпадении идентификатора.</p>
 @if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null))
 {
     <p class="notice">Loki: @IndexModel.Status(source.Status). @source.Detail Показаны только уже сохранённые события.</p>
@@ -10,8 +10,8 @@
 @if (Model.Error is not null) { <p class="notice">@Model.Error</p> }
 @if (Model.Database is { } database)
 {
-    <p>База: <strong>@database</strong>. @(Model.EventId is null ? "До 200 последних записей." : "Одна запись.")</p>
-    @if (Model.EventId is not null) { <p><a asp-page="/History">Все последние записи</a></p> }
+    <p>База: <strong>@database</strong>. @(Model.EventId is not null ? "Одна запись." : Model.SessionKey is not null ? "История одного сеанса." : "Все сохранённые события, от новых к старым.")</p>
+    @if (Model.EventId is not null || Model.SessionKey is not null) { <p><a asp-page="/History">Все последние записи</a></p> }
     @if (Model.Events.Count == 0) { <p>Сохранённых записей для этого выбора нет.</p> }
     else
     {
@@ -21,5 +21,13 @@
         {
             <tr><td><a asp-page="/History" asp-route-id="@item.Id">@item.OccurredAt.ToString("u")</a></td><td>@item.KindLabel</td><td>@item.Role</td><td>@item.Client</td><td>@item.SessionId</td><td>@item.Command</td><td>@item.ObjectName</td><td>@(item.Classification == "unclassified" ? "Не классифицировано полностью" : item.Classification == "classified" ? "Поддерживаемая форма" : null)</td></tr>
         }</tbody></table></div>
+    }
+    @if (Model.EventId is null && Model.Error is null && (Model.PageNumber > 1 || Model.HasNext))
+    {
+        <nav aria-label="Страницы истории">
+            @if (Model.PageNumber > 1) { <a asp-page="/History" asp-route-p="@(Model.PageNumber - 1)" asp-route-session="@Model.SessionKey" rel="prev">Назад</a> }
+            <span>Страница @Model.PageNumber</span>
+            @if (Model.HasNext) { <a asp-page="/History" asp-route-p="@(Model.PageNumber + 1)" asp-route-session="@Model.SessionKey" rel="next">Далее</a> }
+        </nav>
     }
 }

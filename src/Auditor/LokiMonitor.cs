@@ -1,6 +1,6 @@
 namespace Auditor;
 
-public sealed class LokiMonitor(ProfileState state, AuditorOptions options, AuditStore store, AuditRules rules) : BackgroundService
+public sealed class LokiMonitor(ProfileState state, AuditorOptions options, AuditStore store, AuditRules rules, ILogger<LokiMonitor> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -10,8 +10,18 @@ public sealed class LokiMonitor(ProfileState state, AuditorOptions options, Audi
             BaseAddress = loki.Url, Timeout = TimeSpan.FromSeconds(6), MaxResponseContentBufferSize = 32 * 1024 * 1024
         };
         var client = loki is not null && http is not null ? new LokiClient(http, loki.Source) : null;
+        var nextPrune = DateTimeOffset.MinValue;
         while (!stoppingToken.IsCancellationRequested)
         {
+            if (DateTimeOffset.UtcNow >= nextPrune)
+            {
+                nextPrune = DateTimeOffset.UtcNow.AddHours(1);
+                try { await store.PruneAsync(stoppingToken); }
+                catch (Exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning("Could not apply SQLite retention.");
+                }
+            }
             var delay = TimeSpan.FromSeconds(5);
             if (state.Current.Lease is { } lease)
             {

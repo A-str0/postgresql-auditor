@@ -12,6 +12,8 @@ public sealed class AuditorOptions(IConfiguration configuration)
 {
     private readonly IConfiguration section = configuration.GetSection("Auditor");
     public string StorePath => section["StorePath"] ?? "auditor.db";
+    public AuditRetention Retention => new(section.GetValue("Retention:MaxAgeDays", AuditRetention.Default.MaxAgeDays),
+        section.GetValue("Retention:MaxEvents", AuditRetention.Default.MaxEvents));
     public string? TrustedAddresses => section["TrustedAddresses"];
     public SslMode SslMode => section.GetValue("Postgres:SslMode", SslMode.VerifyFull);
 
