@@ -289,7 +289,9 @@ def main():
     compose("stop", "loki")
     wait_for("Loki unavailable with PostgreSQL fresh", lambda: health("available", "unavailable", True))
     assert "Показаны только уже сохранённые" in html.unescape(web("/History"))
-    assert "История может отставать" in html.unescape(web("/")) and 'data-count=' in web("/")
+    outage_overview = html.unescape(web("/"))
+    assert "Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные." in outage_overview
+    assert "Заблокирован интервал Loki" in outage_overview and 'data-count=' in outage_overview
     psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
     compose("start", "loki")
     wait_for("recovery and backlog", lambda: health("available", "available", True) and SCHEMA + ".backlog" in web("/History"))

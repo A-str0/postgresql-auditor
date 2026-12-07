@@ -33,6 +33,35 @@ public sealed class PrivilegeTests
         Assert.Empty(snapshot.Origins(2, table, "UPDATE"));
     }
 
+    [Fact]
+    public void OriginsCarryEveryContributingInheritEdgeAndItsGrantor()
+    {
+        Membership[] edges = [new(1, 2, 7, true, true, false), new(1, 2, 6, true, false, false),
+            new(1, 3, 7, true, false, false), new(2, 4, 7, true, false, false), new(3, 4, 6, true, true, false)];
+        var snapshot = new PrivilegeSnapshot(
+            [Role(1, "member"), Role(2, "middle1"), Role(3, "middle2"), Role(4, "pg_read_all_data"),
+                Role(5, "unrelated"), Role(6, "grantor1"), Role(7, "grantor2")],
+            [..edges, new(1, 4, 7, false, true, false), new(1, 5, 7, true, true, false), new(5, 4, 7, false, true, false)],
+            [], []);
+        var acl = new AclGrant(4, 6, "SELECT", true);
+        var table = new AuditedObject(8, AuditedObjectKind.Table, "fixture", "sample", 7, false, [acl]);
+        var origins = snapshot.Origins(1, table, "SELECT");
+        Assert.Collection(origins,
+            origin =>
+            {
+                Assert.Equal(PrivilegeOrigin.Inherited, origin.Origin);
+                Assert.Equal(acl, origin.Acl);
+                Assert.Equal(edges.ToHashSet(), origin.Inheritance.ToHashSet());
+            },
+            origin =>
+            {
+                Assert.Equal(PrivilegeOrigin.BuiltInRole, origin.Origin);
+                Assert.Null(origin.Acl);
+                Assert.Equal(edges.ToHashSet(), origin.Inheritance.ToHashSet());
+            });
+        Assert.All(snapshot.Origins(4, table, "SELECT"), origin => Assert.Empty(origin.Inheritance));
+    }
+
     [DemoPostgresFact]
     public async Task MatchesPostgresForSupportedPrivileges()
     {

@@ -58,7 +58,27 @@
                 @if (effective.Length == 0) { <span>Нет поддерживаемых объектных прав</span> }
                 @foreach (var item in effective)
                 {
-                    <div><strong>@item.Privilege</strong>: @string.Join("; ", item.Origins.Select(g => PrivilegesModel.OriginLabel(rights, g)))</div>
+                    <div><strong>@item.Privilege</strong>:
+                    @foreach (var origin in item.Origins)
+                    {
+                        <div>
+                            @PrivilegesModel.OriginLabel(rights, origin)
+                            @if (origin.Acl is { } acl)
+                            {
+                                <span> (@rights.RoleName(acl.Grantor) выдал @rights.RoleName(acl.Grantee)@(acl.Grantable ? ", с правом выдачи" : ""))</span>
+                            }
+                            @if (origin.Inheritance.Count > 0)
+                            {
+                                <ul aria-label="Связи INHERIT">
+                                @foreach (var edge in origin.Inheritance)
+                                {
+                                    <li>@rights.RoleName(edge.Member) → @rights.RoleName(edge.GrantedRole) (@(edge.Implicit ? "неявно: владелец БД" : $"выдал {rights.RoleName(edge.Grantor)}"))</li>
+                                }
+                                </ul>
+                            }
+                        </div>
+                    }
+                    </div>
                 }
             }
             </td></tr>

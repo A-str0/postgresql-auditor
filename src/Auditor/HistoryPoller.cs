@@ -31,7 +31,7 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
         if (queryTimeout is { } timeout) budget.CancelAfter(timeout);
 
         string? CoverageDetail() => rejected is { } ns
-            ? FormattableString.Invariant($"Сохранена неполная история: формат записи pgAudit не поддержан (последнее обнаружение: {DateTimeOffset.UnixEpoch.AddTicks(ns / 100):u}, время Loki).")
+            ? FormattableString.Invariant($"Сохранена неполная история: запись pgAudit не распознана или не содержит имени БД (последнее обнаружение: {DateTimeOffset.UnixEpoch.AddTicks(ns / 100):u}, время Loki).")
             : null;
         string WithCoverage(string detail) => CoverageDetail() is { } coverage ? $"{detail} {coverage}" : detail;
 
@@ -40,7 +40,7 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
             var smaller = Math.Max(window.MinSpanNs, (end - next) / 2);
             var reduced = reduceSpan && smaller < end - next;
             if (reduced) spanNs = smaller;
-            var retry = reduced ? " Следующая попытка использует меньшее окно." : " Позиция чтения сохранена без изменений.";
+            var retry = " Позиция чтения не изменена." + (reduced ? " Следующая попытка использует меньшее окно." : "");
             return new(status, WithCoverage(FormattableString.Invariant($"Заблокирован интервал Loki [{readFrom}, {readTo}) нс Unix: {reason}.{retry}")));
         }
 
@@ -71,9 +71,14 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
                     : Blocked("incomplete", "достигнут предел записей с одной временной меткой");
             budget.Token.ThrowIfCancellationRequested();
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested)
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested &&
+            (budget.IsCancellationRequested || error.InnerException is TimeoutException))
         {
             return Blocked("incomplete", "исчерпан лимит времени чтения", reduceSpan: true);
+        }
+        catch (LokiIncompleteResponseException) when (!ct.IsCancellationRequested)
+        {
+            return Blocked("incomplete", "Loki не подтвердил полный ответ");
         }
         catch (Exception) when (!ct.IsCancellationRequested) { return Blocked("unavailable", "чтение не удалось"); }
 
@@ -82,8 +87,9 @@ public sealed class HistoryPoller(ILogSource source, AuditStore store, string sc
         foreach (var entry in entries)
         {
             ct.ThrowIfCancellationRequested();
-            var item = PostgresLogParser.Parse(entry, out var rejectedDatabase);
-            if (rejectedDatabase == database) rejected = Math.Max(rejected ?? long.MinValue, entry.TimestampNs);
+            var item = PostgresLogParser.Parse(entry, out var rejectedAudit);
+            if (rejectedAudit is not null && (rejectedAudit.Database is null || rejectedAudit.Database == database))
+                rejected = Math.Max(rejected ?? long.MinValue, entry.TimestampNs);
             if (item is null || item.Database != database) continue;
             var id = PostgresLogParser.Hash(scope + ":" + item.Database + ":" + item.Identity);
             var result = rules.Evaluate(item);

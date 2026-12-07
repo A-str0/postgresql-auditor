@@ -10,17 +10,24 @@ public static class PostgresLogParser
 {
     public static AuditEventContext? Parse(LogEntry entry) => Parse(entry, out _);
 
-    public static AuditEventContext? Parse(LogEntry entry, out string? rejectedAuditDatabase)
+    internal sealed record RejectedAudit(string? Database);
+
+    internal static AuditEventContext? Parse(LogEntry entry, out RejectedAudit? rejectedAudit)
     {
-        rejectedAuditDatabase = null;
+        rejectedAudit = null;
         try
         {
             using var document = JsonDocument.Parse(entry.Line);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return null;
             string? Get(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-            if (Get("dbname") is not { Length: > 0 and <= 63 } database) return null;
             var message = Get("message") ?? "";
+            var isAudit = message.StartsWith("AUDIT:", StringComparison.Ordinal);
+            if (Get("dbname") is not { Length: > 0 and <= 63 } database || database.Any(char.IsControl))
+            {
+                if (isAudit) rejectedAudit = new(null);
+                return null;
+            }
             var timestamp = EventTimestamp(Get("timestamp"), entry.TimestampNs);
             var session = Get("session_id");
             if (session is not { Length: > 0 and <= 40 } || !session.All(c => char.IsAsciiHexDigit(c) || c == '.')) session = null;
@@ -43,12 +50,12 @@ public static class PostgresLogParser
             if (message.StartsWith("connection authorized:", StringComparison.Ordinal)) return Event(AuditEventKind.Connection);
             if (message.StartsWith("disconnection:", StringComparison.Ordinal)) return Event(AuditEventKind.Disconnection);
             if (Get("error_severity") == "FATAL" && Get("state_code") is "28P01" or "28000") return Event(AuditEventKind.LoginFailure);
-            if (!message.StartsWith("AUDIT:", StringComparison.Ordinal)) return null;
+            if (!isAudit) return null;
             var fields = message.StartsWith("AUDIT: ", StringComparison.Ordinal) ? ParseCsv(message.AsSpan(7)) : null;
             if (fields is not { Count: 9 or 10 } || fields[0] is not ("SESSION" or "OBJECT") ||
-                (fields.Count == 10 && !ulong.TryParse(fields[9], NumberStyles.None, CultureInfo.InvariantCulture, out _)))
+                !IsUnsigned(fields[1]) || !IsUnsigned(fields[2]) || (fields.Count == 10 && !IsUnsigned(fields[9])))
             {
-                rejectedAuditDatabase = database;
+                rejectedAudit = new(database);
                 return null;
             }
             var tag = fields[4];
@@ -60,6 +67,8 @@ public static class PostgresLogParser
         }
         catch (JsonException) { return null; }
     }
+
+    private static bool IsUnsigned(string value) => ulong.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _);
 
     private static long EventTimestamp(string? text, long fallback)
     {

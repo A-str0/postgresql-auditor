@@ -10,6 +10,8 @@ public interface ILogSource
     Task<IReadOnlyList<LogEntry>> QueryAsync(long startNs, long endNs, int limit, CancellationToken ct);
 }
 
+internal sealed class LokiIncompleteResponseException() : Exception("Loki returned an incomplete query result.");
+
 public sealed class LokiClient(HttpClient http, string source) : ILogSource
 {
     public async Task<IReadOnlyList<LogEntry>> QueryAsync(long startNs, long endNs, int limit, CancellationToken ct)
@@ -22,8 +24,8 @@ public sealed class LokiClient(HttpClient http, string source) : ILogSource
         var root = document.RootElement;
         var data = root.GetProperty("data");
         if (root.GetProperty("status").GetString() != "success" || data.GetProperty("resultType").GetString() != "streams" ||
-            (root.TryGetProperty("warnings", out var warnings) && warnings.GetArrayLength() > 0))
-            throw new InvalidDataException("Loki did not return an unqualified stream result.");
+            (root.TryGetProperty("warnings", out var warnings) && (warnings.ValueKind != JsonValueKind.Array || warnings.GetArrayLength() > 0)))
+            throw new LokiIncompleteResponseException();
         var entries = new List<LogEntry>();
         foreach (var stream in data.GetProperty("result").EnumerateArray())
         {

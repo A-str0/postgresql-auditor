@@ -62,6 +62,71 @@ public sealed class HistoryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("""{"message":"AUDIT: SESSION,1,1,READ,SELECT,,,SELECT 1,<not logged>"}""")]
+    [InlineData("""{"dbname":"demo","message":"AUDIT: SESSION,new-layout,READ,SELECT,TABLE,fixture.sample,SELECT 1,<not logged>"}""")]
+    public async Task UnattributedOrInvalidAuditIsNotSilentlySkipped(string line)
+    {
+        var store = Store;
+        var result = await Poll(store, new Logs([Entry(Now - 1, 1) with { Line = line }])).RunOnceAsync(None);
+        Assert.Equal("incomplete", result.Status);
+        Assert.True(result.ReadSucceeded);
+        Assert.Contains("pgAudit", result.Detail);
+        Assert.Empty((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
+        Assert.Equal(Now, await store.ReadCursorAsync("scope", None));
+        var restarted = await Poll(Store, new Logs([]), now: Now + 10).RunOnceAsync(None);
+        Assert.Equal("incomplete", restarted.Status);
+        Assert.Contains("pgAudit", restarted.Detail);
+    }
+
+    [Fact]
+    public async Task WarnedLokiResponseDoesNotAdvanceCursor()
+    {
+        var store = Store;
+        await store.SaveBatchAsync("scope", Now - 4, [], None);
+        using var http = new HttpClient(new LokiResponse("""{"status":"success","data":{"resultType":"streams","result":[]},"warnings":["partial result with private data"]}"""))
+            { BaseAddress = new Uri("http://loki.invalid/") };
+        var result = await Poll(store, new LokiClient(http, "fixture")).RunOnceAsync(None);
+        Assert.Equal("incomplete", result.Status);
+        Assert.False(result.ReadSucceeded);
+        Assert.Contains("Loki", result.Detail);
+        Assert.DoesNotContain("private data", result.Detail);
+        Assert.Equal(Now - 4, await store.ReadCursorAsync("scope", None));
+    }
+
+    [Fact]
+    public async Task QueryDeadlineIsIncompleteAndKeepsInitialLookbackOnRetry()
+    {
+        var store = Store;
+        var now = Now;
+        var logs = new Logs([Entry(Now - 3, 1)]) { StallOnce = true };
+        var poller = new HistoryPoller(logs, store, "scope", "demo", Window, () => now, new AuditRules(null));
+        var blocked = await poller.RunOnceAsync(None, TimeSpan.FromMilliseconds(30));
+        Assert.Equal("incomplete", blocked.Status);
+        Assert.False(blocked.ReadSucceeded);
+        Assert.Contains("лимит времени", blocked.Detail);
+        Assert.Null(await store.ReadCursorAsync("scope", None));
+        now += 5;
+        Assert.True((await poller.RunOnceAsync(None)).ReadSucceeded);
+        Assert.Single((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
+    }
+
+    [Fact]
+    public async Task LokiRequestTimeoutRetriesSmallerWindow()
+    {
+        var store = Store;
+        await store.SaveBatchAsync("scope", Now - 8, [], None);
+        using var http = new HttpClient(new StalledLokiResponse())
+            { BaseAddress = new Uri("http://loki.invalid/"), Timeout = TimeSpan.FromMilliseconds(30) };
+        var poller = Poll(store, new LokiClient(http, "fixture"));
+        var blocked = await poller.RunOnceAsync(None);
+        Assert.Equal("incomplete", blocked.Status);
+        Assert.Contains("меньшее окно", blocked.Detail);
+        Assert.Equal(Now - 8, await store.ReadCursorAsync("scope", None));
+        Assert.True((await poller.RunOnceAsync(None)).CatchingUp);
+        Assert.Equal(Now - 4, await store.ReadCursorAsync("scope", None));
+    }
+
+    [Theory]
     [InlineData("6b16add0.117", "2026-12-07 13:00:00 UTC", 279, true)]
     [InlineData("6b16add0.117", "2026-12-07 13:00:01 UTC", 279, false)]
     [InlineData("6b16add0.117", "2026-12-07 13:00:00 UTC", 280, false)]
@@ -196,7 +261,7 @@ public sealed class HistoryTests : IDisposable
             Assert.DoesNotContain(marker, System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file)), StringComparison.Ordinal);
     }
 
-    private static HistoryPoller Poll(AuditStore store, Logs logs, string scope = "scope", long now = Now) =>
+    private static HistoryPoller Poll(AuditStore store, ILogSource logs, string scope = "scope", long now = Now) =>
         new(logs, store, scope, "demo", Window, () => now, new AuditRules(null));
 
     private static LogEntry Entry(long timestamp, int line, string database = "demo") => new(timestamp, new Dictionary<string, string>(),
@@ -205,10 +270,32 @@ public sealed class HistoryTests : IDisposable
     private sealed class Logs(LogEntry[] entries) : ILogSource
     {
         public long? FailWhenStartingAt { get; init; }
-        public Task<IReadOnlyList<LogEntry>> QueryAsync(long startNs, long endNs, int limit, CancellationToken ct)
+        public bool StallOnce { get; set; }
+        public async Task<IReadOnlyList<LogEntry>> QueryAsync(long startNs, long endNs, int limit, CancellationToken ct)
         {
             if (startNs == FailWhenStartingAt) throw new HttpRequestException("source unavailable");
-            return Task.FromResult<IReadOnlyList<LogEntry>>(entries.Where(x => x.TimestampNs >= startNs && x.TimestampNs < endNs).Take(limit).ToArray());
+            if (StallOnce)
+            {
+                StallOnce = false;
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }
+            return entries.Where(x => x.TimestampNs >= startNs && x.TimestampNs < endNs).Take(limit).ToArray();
+        }
+    }
+
+    private sealed class LokiResponse(string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage { Content = new StringContent(body) });
+    }
+
+    private sealed class StalledLokiResponse : HttpMessageHandler
+    {
+        private int attempts;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (++attempts == 1) await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new HttpResponseMessage { Content = new StringContent("""{"status":"success","data":{"resultType":"streams","result":[]}}""") };
         }
     }
 

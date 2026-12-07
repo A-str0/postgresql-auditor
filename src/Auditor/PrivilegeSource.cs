@@ -11,7 +11,10 @@ public sealed record RoleSnapshot(long Oid, string Name, bool Superuser, bool In
 public sealed record Membership(long Member, long GrantedRole, long Grantor, bool Inherit, bool Set, bool Admin, bool Implicit = false);
 public sealed record AclGrant(long Grantee, long Grantor, string Privilege, bool Grantable);
 public sealed record FutureGrant(long Owner, string? Schema, string ObjectType, AclGrant? Grant);
-public sealed record EffectiveGrant(PrivilegeOrigin Origin, long Via, AclGrant? Acl = null);
+public sealed record EffectiveGrant(PrivilegeOrigin Origin, long Via, AclGrant? Acl = null)
+{
+    public IReadOnlyList<Membership> Inheritance { get; init; } = [];
+}
 
 public sealed record AuditedObject(long Oid, AuditedObjectKind Kind, string? Schema, string Name, long Owner, bool BuiltInAcl, IReadOnlyList<AclGrant> Acl)
 {
@@ -32,6 +35,7 @@ public sealed class PrivilegeSnapshot(IReadOnlyList<RoleSnapshot> roles, IReadOn
 {
     private readonly Dictionary<long, RoleSnapshot> rolesByOid = roles.ToDictionary(role => role.Oid);
     private readonly ILookup<long, long> inherited = memberships.Where(m => m.Inherit).ToLookup(m => m.Member, m => m.GrantedRole);
+    private readonly ILookup<long, Membership> inheritedByGrantedRole = memberships.Where(m => m.Inherit).ToLookup(m => m.GrantedRole);
     private readonly ConcurrentDictionary<long, HashSet<long>> closure = new();
     public IReadOnlyList<RoleSnapshot> Roles { get; } = roles;
     public IReadOnlyList<Membership> Memberships { get; } = memberships;
@@ -51,7 +55,7 @@ public sealed class PrivilegeSnapshot(IReadOnlyList<RoleSnapshot> roles, IReadOn
             if (grant.Privilege != privilege) continue;
             if (grant.Grantee == 0) origins.Add(new(PrivilegeOrigin.Public, 0, grant));
             else if (grant.Grantee == role) origins.Add(new(PrivilegeOrigin.Direct, role, grant));
-            else if (usable.Contains(grant.Grantee)) origins.Add(new(PrivilegeOrigin.Inherited, grant.Grantee, grant));
+            else if (usable.Contains(grant.Grantee)) origins.Add(new(PrivilegeOrigin.Inherited, grant.Grantee, grant) { Inheritance = InheritanceEdges(role, grant.Grantee, usable) });
         }
         foreach (var via in usable)
         {
@@ -64,9 +68,28 @@ public sealed class PrivilegeSnapshot(IReadOnlyList<RoleSnapshot> roles, IReadOn
                 ("pg_maintain", AuditedObjectKind.Table, "MAINTAIN") => true,
                 _ => false
             };
-            if (grants) origins.Add(new(PrivilegeOrigin.BuiltInRole, via));
+            if (grants) origins.Add(new(PrivilegeOrigin.BuiltInRole, via) { Inheritance = InheritanceEdges(role, via, usable) });
         }
         return origins;
+    }
+
+    private IReadOnlyList<Membership> InheritanceEdges(long role, long via, HashSet<long> usable)
+    {
+        if (role == via) return [];
+        var edges = new List<Membership>();
+        var seen = new HashSet<long> { via };
+        var remaining = new Queue<long>();
+        remaining.Enqueue(via);
+        // Forward reachability from role intersected with backward reachability from via retains every contributing grant.
+        while (remaining.TryDequeue(out var grantedRole))
+            foreach (var edge in inheritedByGrantedRole[grantedRole])
+                if (usable.Contains(edge.Member))
+                {
+                    edges.Add(edge);
+                    if (seen.Add(edge.Member)) remaining.Enqueue(edge.Member);
+                }
+        edges.Reverse();
+        return edges.AsReadOnly();
     }
 
     private HashSet<long> InheritedRoles(long role)
