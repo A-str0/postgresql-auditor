@@ -32,6 +32,16 @@ public sealed class HistoryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("statement: UPDATE fixture.sample SET id=1")]
+    [InlineData("execute <unnamed>: UPDATE fixture.sample SET id=$1")]
+    public void IgnoresNativeStatementEchoesEvenIfTheyReachLoki(string message)
+    {
+        var line = System.Text.Json.JsonSerializer.Serialize(new { dbname = "demo", message });
+        Assert.Null(PostgresLogParser.Parse(Entry(Now, 1) with { Line = line }, out var rejectedAuditDatabase));
+        Assert.Null(rejectedAuditDatabase);
+    }
+
+    [Theory]
     [InlineData("fixture-app_2.1", "fixture-app_2.1")]
     [InlineData("synthetic 'secret'", null)]
     [InlineData("fixture\nclient", null)]
@@ -42,6 +52,20 @@ public sealed class HistoryTests : IDisposable
         var line = System.Text.Json.JsonSerializer.Serialize(new
         {
             dbname = "demo", message = "connection authorized:", application_name = label
+        });
+        Assert.Equal(expected, PostgresLogParser.Parse(Entry(Now, 1) with { Line = line })!.ApplicationName);
+    }
+
+    [Theory]
+    [InlineData("user=observer database=demo application_name=startup-1", null, "startup-1")]
+    [InlineData("user=other database=demo application_name=startup-1", null, null)]
+    [InlineData("user=observer database=demo application_name=not a label", null, null)]
+    [InlineData("user=observer database=demo application_name=startup-1", "json-1", "json-1")]
+    public void ReadsCompactStartupLabelFromMatchingAuthorizationMessage(string suffix, string? jsonLabel, string? expected)
+    {
+        var line = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            dbname = "demo", user = "observer", message = "connection authorized: " + suffix, application_name = jsonLabel
         });
         Assert.Equal(expected, PostgresLogParser.Parse(Entry(Now, 1) with { Line = line })!.ApplicationName);
     }
