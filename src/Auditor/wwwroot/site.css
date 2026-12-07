@@ -1,0 +1,10 @@
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+body { max-width: 82rem; margin: auto; padding: 1rem; }
+header, nav { display: flex; flex-wrap: wrap; gap: 1rem; }
+header { border-bottom: 1px solid; padding-block: .5rem 1rem; }
+.table { overflow: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: .4rem .65rem; border-bottom: 1px solid; overflow-wrap: anywhere; }
+label { display: block; margin-top: .7rem; }
+input, select, button { font: inherit; max-width: 100%; }
+.notice { border-inline-start: .3rem solid #b76b1d; padding: .5rem .8rem; }

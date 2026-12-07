@@ -1,0 +1,19 @@
+local.file_match "postgres" {
+  path_targets = [{
+    "__path__" = "/var/log/postgresql/audit/*.json",
+    "job" = "postgres-audit",
+    "source" = "demo",
+  }]
+  sync_period = "1s"
+}
+
+loki.source.file "postgres" {
+  targets = local.file_match.postgres.targets
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

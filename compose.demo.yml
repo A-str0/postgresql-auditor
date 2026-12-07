@@ -1,0 +1,117 @@
+name: postgres-auditor-demo
+services:
+  postgres:
+    image: postgres-auditor-demo-db:18.3
+    build: ./demo/postgres
+    environment:
+      POSTGRES_DB: demo
+      POSTGRES_USER: demo_admin
+      POSTGRES_PASSWORD: demo-admin
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=trust
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pgaudit
+      - -c
+      - logging_collector=on
+      - -c
+      - log_destination=jsonlog
+      - -c
+      - lc_messages=C
+      - -c
+      - log_directory=/var/log/postgresql/audit
+      - -c
+      - log_filename=postgres-%Y%m%d%H%M%S.log
+      - -c
+      - log_rotation_age=60min
+      - -c
+      - log_rotation_size=0
+      - -c
+      - log_connections=receipt,authentication,authorization
+      - -c
+      - log_disconnections=on
+      - -c
+      - log_statement=none
+      - -c
+      - pgaudit.log=ddl,role,write
+      - -c
+      - pgaudit.log_parameter=off
+      - -c
+      - pgaudit.log_catalog=off
+      - -c
+      - pgaudit.log_relation=on
+    ports:
+      - '127.0.0.1:15432:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - pglogs:/var/log/postgresql/audit
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U demo_admin -d demo']
+      interval: 10s
+      timeout: 3s
+      retries: 25
+  alloy:
+    image: grafana/alloy:v1.16.1
+    command: [run, --storage.path=/var/lib/alloy, /etc/alloy/config.alloy]
+    volumes:
+      - ./demo/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - pglogs:/var/log/postgresql/audit:ro
+      - alloy:/var/lib/alloy
+  loki:
+    image: grafana/loki:3.7.0
+    command: [-config.file=/etc/loki/local-config.yaml]
+    volumes:
+      - ./demo/loki/config.yml:/etc/loki/local-config.yaml:ro
+      - loki:/loki
+    ports:
+      - '127.0.0.1:13100:3100'
+  grafana:
+    image: grafana/grafana:13.0.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: demo-grafana
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: 'false'
+      GF_PLUGINS_PREINSTALL_DISABLED: 'true'
+    volumes:
+      - ./demo/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+    ports:
+      - '127.0.0.1:13000:3000'
+  auditor:
+    image: postgres-auditor:1.0.0
+    build: .
+    environment:
+      AllowedHosts: 'localhost;127.0.0.1;[::1]'
+      Auditor__Postgres__Host: postgres
+      Auditor__Postgres__Port: 5432
+      Auditor__Postgres__Database: demo
+      Auditor__Postgres__User: demo_observer
+      Auditor__Postgres__PasswordFile: /run/secrets/observer_password
+      Auditor__Postgres__SslMode: Disable
+      Auditor__Loki__Url: http://loki:3100
+      Auditor__Loki__Source: demo
+      Auditor__Loki__PostgresHost: postgres
+      Auditor__Loki__PostgresPort: 5432
+      Auditor__TrustedAddresses: '127.0.0.1,::1'
+    ports:
+      - '127.0.0.1:18080:8080'
+    volumes:
+      - audit:/data
+    secrets:
+      - observer_password
+  log_cleanup:
+    image: postgres-auditor-demo-db:18.3
+    entrypoint: [/bin/sh, -ec]
+    user: postgres
+    command: ['while true; do find /var/log/postgresql/audit -maxdepth 1 -type f \( -name "postgres-*.json" -o -name "postgres-*.log" \) -mmin +2880 -delete; sleep 3600; done']
+    volumes:
+      - pglogs:/var/log/postgresql/audit
+secrets:
+  observer_password:
+    file: ./demo/postgres/observer-password.txt
+volumes:
+  pgdata:
+  pglogs:
+  alloy:
+  loki:
+  audit:

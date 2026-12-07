@@ -1,0 +1,14 @@
+@page
+@model SettingsModel
+@{ ViewData["Title"] = "Настройки"; }
+<h1>Настройки подключения</h1>
+<p>Один активный профиль. Пароль из формы хранится только в памяти процесса. Для удалённой БД используйте проверяемый TLS. Настройка TLS на сервере Auditor: <strong>@Model.Transport</strong>.</p>
+@if (Model.Error is not null) { <p class="notice" role="alert">@Model.Error</p> }
+<form method="post">
+    <label asp-for="Host">Хост</label><input asp-for="Host" required maxlength="253">
+    <label asp-for="Port">Порт</label><input asp-for="Port" required min="1" max="65535">
+    <label asp-for="Database">База данных</label><input asp-for="Database" required maxlength="63">
+    <label asp-for="UserName">Роль PostgreSQL</label><input asp-for="UserName" required maxlength="63" autocomplete="username">
+    <label for="password">Пароль</label><input type="password" id="password" name="password" required maxlength="1024" autocomplete="current-password">
+    <p><button type="submit">Проверить и активировать</button></p>
+</form>

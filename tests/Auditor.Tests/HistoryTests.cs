@@ -1,0 +1,130 @@
+using Auditor;
+
+public sealed class HistoryTests : IDisposable
+{
+    private readonly string path = Path.Combine(Path.GetTempPath(), $"auditor-test-{Guid.NewGuid():N}.db");
+    private static readonly CancellationToken None = CancellationToken.None;
+    private const long Now = 1_800_000_000_000_000_000;
+    private static readonly HistoryWindow Window = new(10, 2, 0, 4, 3, 64);
+    private AuditStore Store => new(path);
+
+    [Fact]
+    public void ParsesConnectionAndAuditFixtures()
+    {
+        var entry = Entry(Now, 1);
+        Assert.Equal(AuditEventKind.Connection, PostgresLogParser.Parse(entry)!.Kind);
+        var failed = entry with { Line = """{"dbname":"demo","user":"someone","error_severity":"FATAL","state_code":"28P01","remote_host":"127.0.0.2"}""" };
+        Assert.Equal(AuditEventKind.LoginFailure, PostgresLogParser.Parse(failed)!.Kind);
+        var disconnected = entry with { Line = """{"dbname":"demo","message":"disconnection: session time: 0:00:09"}""" };
+        Assert.Equal(AuditEventKind.Disconnection, PostgresLogParser.Parse(disconnected)!.Kind);
+        var audit = entry with { Line = """{"dbname":"demo","message":"AUDIT: SESSION,1,1,WRITE,UPDATE,TABLE,fixture.sample,\"UPDATE fixture.sample SET note='a,b'\",<not logged>"}""" };
+        var parsed = PostgresLogParser.Parse(audit)!;
+        Assert.Equal(AuditEventKind.Statement, parsed.Kind);
+        Assert.Equal("fixture.sample", parsed.ObjectName);
+        Assert.Equal("UPDATE fixture.sample SET note='a,b'", parsed.Sql);
+        Assert.Null(PostgresLogParser.Parse(entry with { Line = """{"dbname":"demo","message":"arbitrary server log"}""" }));
+    }
+
+    [Fact]
+    public async Task EmptyWindowIsAvailable()
+    {
+        var store = Store;
+        var result = await Poll(store, new Logs([])).RunOnceAsync(None);
+        Assert.Equal("available", result.Status);
+        Assert.Equal(Now, await store.ReadCursorAsync("scope", None));
+        Assert.Empty(await store.ReadEventsAsync("scope", "demo", null, None));
+    }
+
+    [Fact]
+    public async Task SaturatedWindowDoesNotLoseRecords()
+    {
+        var store = Store;
+        var result = await Poll(store, new Logs([Entry(Now - 4, 1), Entry(Now - 3, 2), Entry(Now - 2, 3)])).RunOnceAsync(None);
+        Assert.Equal("available", result.Status);
+        Assert.Equal(3, (await store.ReadEventsAsync("scope", "demo", null, None)).Count);
+    }
+
+    [Fact]
+    public async Task FailedReadDoesNotAdvanceCursorOrCommitFirstHalf()
+    {
+        var store = Store;
+        await store.SaveBatchAsync("scope", Now - 4, [], None);
+        var logs = new Logs([Entry(Now - 4, 1), Entry(Now - 3, 2), Entry(Now - 2, 3)]) { FailWhenStartingAt = Now - 3 };
+        var result = await Poll(store, logs).RunOnceAsync(None);
+        Assert.Equal("unavailable", result.Status);
+        Assert.Equal(Now - 4, await store.ReadCursorAsync("scope", None));
+        Assert.Empty(await store.ReadEventsAsync("scope", "demo", null, None));
+    }
+
+    [Fact]
+    public async Task SaturatedSingleTimestampIsIncompleteWithoutAdvance()
+    {
+        var store = Store;
+        var result = await Poll(store, new Logs([Entry(Now - 1, 1), Entry(Now - 1, 2), Entry(Now - 1, 3)])).RunOnceAsync(None);
+        Assert.Equal("incomplete", result.Status);
+        Assert.Null(await store.ReadCursorAsync("scope", None));
+        Assert.Empty(await store.ReadEventsAsync("scope", "demo", null, None));
+    }
+
+    [Fact]
+    public async Task ReplayAfterRestartIsIdempotent()
+    {
+        await Poll(Store, new Logs([Entry(Now - 1, 1)])).RunOnceAsync(None);
+        // A collector can resend the same PostgreSQL session/log-line with a new Loki timestamp.
+        await Poll(Store, new Logs([Entry(Now, 1)]), now: Now + 1).RunOnceAsync(None);
+        Assert.Single(await Store.ReadEventsAsync("scope", "demo", null, None));
+        Assert.Equal(Now + 1, await Store.ReadCursorAsync("scope", None));
+    }
+
+    [Fact]
+    public async Task HistoryIsScopedToTarget()
+    {
+        var logs = new Logs([Entry(Now - 3, 1), Entry(Now - 2, 2, "other")]);
+        await Poll(Store, logs).RunOnceAsync(None);
+        await Poll(Store, logs, "other-source").RunOnceAsync(None);
+        Assert.Single(await Store.ReadEventsAsync("scope", "demo", null, None));
+        Assert.Empty(await Store.ReadEventsAsync("scope", "other", null, None));
+        Assert.Empty(await Store.ReadEventsAsync("unknown-source", "demo", null, None));
+        Assert.NotEqual((await Store.ReadEventsAsync("scope", "demo", null, None))[0].Id,
+            (await Store.ReadEventsAsync("other-source", "demo", null, None))[0].Id);
+    }
+
+    [Fact]
+    public async Task NormalizationStoresWarningsOnceAndNeverPersistsStatementText()
+    {
+        const string marker = "synthetic-secret-fragment";
+        var source = Entry(Now - 1, 9) with
+        {
+            Line = """{"dbname":"demo","session_start":"2026-12-07 12:00:00 UTC","session_id":"abc.2","line_num":9,"message":"AUDIT: SESSION,1,1,WRITE,UPDATE,,fixture.sample,UPDATE fixture.sample SET note='synthetic-secret-fragment',<not logged>"}"""
+        };
+        await Poll(Store, new Logs([source])).RunOnceAsync(None);
+        await Poll(Store, new Logs([source with { TimestampNs = Now }]), now: Now + 1).RunOnceAsync(None);
+        var warning = Assert.Single(await Store.ReadWarningsAsync("scope", "demo", None));
+        Assert.Equal("wide-update", warning.Rule);
+        Assert.Equal(warning.Event.Id, Assert.Single(await Store.ReadEventsAsync("scope", "demo", warning.Event.Id, None)).Id);
+        Assert.Empty(await Store.ReadWarningsAsync("scope", "other", None));
+        foreach (var file in new[] { path, path + "-wal" }.Where(File.Exists))
+            Assert.DoesNotContain(marker, System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file)), StringComparison.Ordinal);
+    }
+
+    private static HistoryPoller Poll(AuditStore store, Logs logs, string scope = "scope", long now = Now) =>
+        new(logs, store, scope, "demo", Window, () => now, new AuditRules(null));
+
+    private static LogEntry Entry(long timestamp, int line, string database = "demo") => new(timestamp, new Dictionary<string, string>(),
+        $$"""{"timestamp":"2026-12-07 12:00:00.123 UTC","session_start":"2026-12-07 12:00:00 UTC","session_id":"6b16.1","line_num":{{line}},"user":"observer","dbname":"{{database}}","remote_host":"127.0.0.1","message":"connection authorized: user=observer database={{database}}"}""");
+
+    private sealed class Logs(LogEntry[] entries) : ILogSource
+    {
+        public long? FailWhenStartingAt { get; init; }
+        public Task<IReadOnlyList<LogEntry>> QueryAsync(long startNs, long endNs, int limit, CancellationToken ct)
+        {
+            if (startNs == FailWhenStartingAt) throw new HttpRequestException("source unavailable");
+            return Task.FromResult<IReadOnlyList<LogEntry>>(entries.Where(x => x.TimestampNs >= startNs && x.TimestampNs < endNs).Take(limit).ToArray());
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (var suffix in new[] { "", "-shm", "-wal" }) File.Delete(path + suffix);
+    }
+}

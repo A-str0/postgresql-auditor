@@ -1,0 +1,22 @@
+using System.Net;
+
+namespace Auditor;
+
+public enum AuditEventKind { Connection = 1, Disconnection, LoginFailure, Statement }
+
+public sealed record AuditEvent(string Id, long TimestampNs, AuditEventKind Kind, string? Role, string Database,
+    IPAddress? Client, string? SessionId, string? Command, string? ObjectName, string? Classification)
+{
+    public DateTimeOffset OccurredAt => DateTimeOffset.UnixEpoch.AddTicks(TimestampNs / 100);
+    public string KindLabel => Kind switch
+    {
+        AuditEventKind.Connection => "Подключение",
+        AuditEventKind.Disconnection => "Завершение сеанса",
+        AuditEventKind.LoginFailure => "Ошибка входа",
+        _ => "Действие pgAudit"
+    };
+}
+
+// This type is short-lived input for normalization and rules; the store accepts AuditEvent instead.
+public sealed record AuditEventContext(string Identity, long TimestampNs, AuditEventKind Kind, string? Role, string Database,
+    IPAddress? Client, string? SessionId, string? Command, string? ObjectName, string? Sql);

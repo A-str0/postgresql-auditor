@@ -1,0 +1,6 @@
+*
+!src/
+!src/Auditor/
+!src/Auditor/**
+**/bin/
+**/obj/

@@ -1,0 +1,31 @@
+using Npgsql;
+
+namespace Auditor;
+
+public sealed record LokiOptions(Uri Url, string Source, string PostgresHost, int PostgresPort)
+{
+    public bool Matches(ConnectionProfile profile) => StringComparer.OrdinalIgnoreCase.Equals(profile.Host, PostgresHost) && profile.Port == PostgresPort;
+    public string HistoryKey(ConnectionProfile profile) => PostgresLogParser.Hash(System.Text.Json.JsonSerializer.Serialize(new { profile.TargetKey, Url, Source }));
+}
+
+public sealed class AuditorOptions(IConfiguration configuration)
+{
+    private readonly IConfiguration section = configuration.GetSection("Auditor");
+    public string StorePath => section["StorePath"] ?? "auditor.db";
+    public string? TrustedAddresses => section["TrustedAddresses"];
+    public SslMode SslMode => section.GetValue("Postgres:SslMode", SslMode.VerifyFull);
+
+    public LokiOptions? Loki => Uri.TryCreate(section["Loki:Url"]?.TrimEnd('/') + "/", UriKind.Absolute, out var url) &&
+        url.Scheme is "http" or "https" && string.IsNullOrEmpty(url.UserInfo) && string.IsNullOrEmpty(url.Query) && string.IsNullOrEmpty(url.Fragment) &&
+        section["Loki:Source"] is { Length: > 0 } source && section["Loki:PostgresHost"] is { Length: > 0 } host
+        ? new(url, source, host, section.GetValue("Loki:PostgresPort", 5432)) : null;
+
+    public async Task<ConnectionProfile?> StartupProfileAsync(CancellationToken ct)
+    {
+        if (section["Postgres:Host"] is not { Length: > 0 } host) return null;
+        if (section["Postgres:PasswordFile"] is not { Length: > 0 } file)
+            throw new InvalidOperationException("A password file is required for unattended PostgreSQL setup.");
+        var password = (await File.ReadAllTextAsync(file, ct)).TrimEnd('\r', '\n');
+        return new(host, section.GetValue("Postgres:Port", 5432), section["Postgres:Database"] ?? "", section["Postgres:User"] ?? "", password);
+    }
+}

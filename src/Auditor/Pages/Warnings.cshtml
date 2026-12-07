@@ -1,0 +1,26 @@
+@page
+@model WarningsModel
+@{ ViewData["Title"] = "Предупреждения"; }
+<h1>Предупреждения</h1>
+<p>Предупреждение объясняет решение правила, но не доказывает атаку, выполнение операции или коммит. Отсутствие предупреждения не означает, что действие безопасно.</p>
+<p>Контроль адресов: @(Model.AddressConfigurationInvalid ? "выключен — ошибка списка доверенных адресов" : Model.AddressCheckEnabled ? "включён" : "выключен — список доверенных адресов не задан").</p>
+@if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null))
+{
+    <p class="notice">Loki: @IndexModel.Status(source.Status). @source.Detail Показаны только уже сохранённые предупреждения.</p>
+}
+@if (Model.Error is not null) { <p class="notice">@Model.Error</p> }
+@if (Model.Database is { } database)
+{
+    <p>База: <strong>@database</strong>. До 200 последних предупреждений.</p>
+    @if (Model.Warnings.Count == 0) { <p>Сохранённых предупреждений нет.</p> }
+    else
+    {
+        <div class="table"><table>
+        <thead><tr><th>Время (UTC)</th><th>Источник</th><th>Контекст</th><th>Правило</th><th>Причина</th></tr></thead>
+        <tbody>@foreach (var warning in Model.Warnings)
+        {
+            var item = warning.Event;
+            <tr><td>@item.OccurredAt.ToString("u")</td><td><a asp-page="/History" asp-route-id="@item.Id">Loki · @item.KindLabel</a></td><td>@item.Role @item.Client @item.Command @item.ObjectName</td><td><code>@warning.Rule</code></td><td>@warning.Reason</td></tr>
+        }</tbody></table></div>
+    }
+}

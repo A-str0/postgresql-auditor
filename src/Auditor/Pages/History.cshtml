@@ -1,0 +1,25 @@
+@page
+@model HistoryModel
+@{ ViewData["Title"] = "История"; }
+<h1>История</h1>
+<p>Зарегистрированные события не доказывают успешный результат запроса или коммит. Текст SQL и параметры здесь не хранятся. Сеансы из журнала не объединяются со снимком.</p>
+@if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null))
+{
+    <p class="notice">Loki: @IndexModel.Status(source.Status). @source.Detail Показаны только уже сохранённые события.</p>
+}
+@if (Model.Error is not null) { <p class="notice">@Model.Error</p> }
+@if (Model.Database is { } database)
+{
+    <p>База: <strong>@database</strong>. @(Model.EventId is null ? "До 200 последних записей." : "Одна запись.")</p>
+    @if (Model.EventId is not null) { <p><a asp-page="/History">Все последние записи</a></p> }
+    @if (Model.Events.Count == 0) { <p>Сохранённых записей для этого выбора нет.</p> }
+    else
+    {
+        <div class="table"><table>
+        <thead><tr><th>Время (UTC)</th><th>Тип</th><th>Роль</th><th>Клиент</th><th>Сеанс журнала</th><th>Команда</th><th>Объект</th><th>Разбор</th></tr></thead>
+        <tbody>@foreach (var item in Model.Events)
+        {
+            <tr><td><a asp-page="/History" asp-route-id="@item.Id">@item.OccurredAt.ToString("u")</a></td><td>@item.KindLabel</td><td>@item.Role</td><td>@item.Client</td><td>@item.SessionId</td><td>@item.Command</td><td>@item.ObjectName</td><td>@(item.Classification == "unclassified" ? "Не классифицировано полностью" : item.Classification == "classified" ? "Поддерживаемая форма" : null)</td></tr>
+        }</tbody></table></div>
+    }
+}

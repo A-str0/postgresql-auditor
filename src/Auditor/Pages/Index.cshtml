@@ -1,0 +1,23 @@
+@page
+@model IndexModel
+@{ ViewData["Title"] = "Покрытие"; }
+<h1>Покрытие</h1>
+@if (Model.View.Lease is { Profile: var profile })
+{
+    <p>Цель: <strong>@profile.Host:@profile.Port / @profile.Database</strong> (роль @profile.User).</p>
+}
+else
+{
+    <p>Нет активного профиля. <a asp-page="/Settings">Проверить и активировать профиль</a>.</p>
+}
+<div class="table"><table>
+<thead><tr><th>Источник</th><th>Состояние</th><th>Последнее успешное чтение (UTC)</th><th>Подробности</th></tr></thead>
+<tbody>
+@foreach (var source in new[] { ("PostgreSQL", Model.View.Postgres), ("Loki", Model.View.Loki) })
+{
+    <tr><th>@source.Item1</th><td>@IndexModel.Status(source.Item2.Status)</td><td>@(source.Item2.LastSuccess?.ToString("u") ?? "—")</td><td>@source.Item2.Detail</td></tr>
+}
+</tbody></table></div>
+<p>Статистика других сеансов: @(Model.View.Snapshot?.Coverage.FullStatistics == true ? "роль статистики и track_activities наблюдаются" : "расширенный доступ не подтверждён").</p>
+<p>Настройки журналирования: @(Model.View.Snapshot?.Coverage.AuditSettingsObserved == true ? "наблюдаются jsonlog, pgAudit и настройки событий подключений" : "не подтверждены для наблюдателя"). Даже подтверждённые настройки не доказывают полноту доставки.</p>
+<p>Доступный, но пустой журнал не считается отказом. Снимки и записи истории показаны отдельно: совпадения PID недостаточно для связи.</p>

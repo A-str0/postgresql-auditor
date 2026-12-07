@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Run the complete acceptance suite against an already started, disposable demo."""
+import hashlib
+import html
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler
+
+COMPOSE = ["docker", "compose", "-f", "compose.demo.yml"]
+if os.getenv("DEMO_ISOLATED") == "1":
+    COMPOSE += ["-f", "demo/compose.isolated.yml"]
+WEB = "http://127.0.0.1:18080"
+HTTP = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+TIMEOUT = int(os.getenv("SMOKE_TIMEOUT", "90"))
+RUN = str(time.time_ns())
+SCHEMA = f"accept_{RUN}"
+FORM_SECRET = f"wrong_demo_profile_{RUN}"
+SQL_ONLY = f"literal_privacy_marker_{RUN}"
+
+
+def compose(*args, env=None, check=True):
+    return subprocess.run(COMPOSE + list(args), env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check, timeout=40)
+
+
+def psql(statement, database="demo"):
+    return compose("exec", "-T", "postgres", "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                   "-U", "demo_admin", "-d", database, "-c", statement).stdout.strip()
+
+
+def web(path, fields=None):
+    with HTTP.open(WEB + path, None if fields is None else urlencode(fields).encode(), timeout=8) as response:
+        return response.read().decode()
+
+
+def wait_for(label, condition):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            if result := condition():
+                return result
+        except (URLError, TimeoutError, ConnectionResetError):
+            pass
+        time.sleep(1)
+    raise AssertionError(f"Timed out: {label}")
+
+
+def health(pg, loki, statistics=None):
+    data = json.loads(web("/health/sources"))
+    coverage = data.get("postgresCoverage") or {}
+    return (data["postgres"]["status"] == pg and data["loki"]["status"] == loki and
+            (statistics is None or coverage.get("fullStatistics") == statistics))
+
+
+def activate(database="demo", role="demo_observer", password="demo-observer", host="postgres"):
+    match = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', web("/Settings"))
+    assert match, "Razor antiforgery token absent"
+    return html.unescape(web("/Settings", dict(Host=host, Port=5432, Database=database, UserName=role,
+                                              password=password, __RequestVerificationToken=html.unescape(match[1]))))
+
+
+def fixture_dump():
+    parts = [compose("exec", "-T", "postgres", *command).stdout for command in (
+        ("pg_dump", "-U", "demo_admin", "-d", "demo", "--schema=fixture"),
+        ("pg_dumpall", "-U", "demo_admin", "--globals-only", "--no-role-passwords"),
+    )]
+    parts.append(psql("SELECT name,setting,source FROM pg_settings WHERE name LIKE 'log_%' OR "
+                      "name LIKE 'pgaudit.%' OR name IN ('track_activities','shared_preload_libraries') ORDER BY name"))
+    parts.append(psql("SELECT datname, datacl FROM pg_database ORDER BY datname"))
+    return hashlib.sha256("\n".join(re.sub(r"^\\(?:un)?restrict .*\n", "", p, flags=re.M) for p in parts).encode()).hexdigest()
+
+
+def object_row(page, identifier):
+    return next((row for row in re.findall(r"<tr>.*?</tr>", page, re.S) if identifier in row), "")
+
+
+def sqlite_evidence(directory):
+    file = Path(directory) / "auditor.db"
+    compose("cp", "auditor:/data/auditor.db", str(file))
+    for suffix in ("-wal", "-shm"):
+        extra = file.with_name(file.name + suffix)
+        extra.unlink(missing_ok=True)
+        compose("cp", "auditor:/data/auditor.db" + suffix, str(extra), check=False)
+    for stored in Path(directory).glob("auditor.db*"):
+        assert not any(secret.encode() in stored.read_bytes() for secret in (FORM_SECRET, SQL_ONLY)), stored.name
+    with sqlite3.connect(file) as database:
+        rows = database.execute("""
+            SELECT e.id, e.object_name, e.command, w.rule, w.reason
+            FROM events e LEFT JOIN warnings w ON w.event_id=e.id
+            WHERE e.object_name LIKE ? ORDER BY e.id, w.rule
+            """, (SCHEMA + ".%",)).fetchall()
+        assert database.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    return rows
+
+
+def main():
+    wait_for("initial coverage", lambda: health("available", "available", True))
+    before = fixture_dump()
+    session = subprocess.Popen(COMPOSE + ["exec", "-T", "-e", "PGPASSWORD=demo-limited", "-e", "PGAPPNAME=" + SCHEMA,
+                               "postgres", "psql", "-Xw", "-h", "postgres", "-U", "demo_limited", "-d", "demo", "-c", "SELECT pg_sleep(45)"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        pid = wait_for("active synthetic session", lambda: psql(
+            f"SELECT pid FROM pg_stat_activity WHERE usename='demo_limited' AND application_name='{SCHEMA}'"))
+        wait_for("observed active session", lambda: "demo_limited" in object_row(web("/Sessions"), f"<td>{pid}</td>"))
+        for route in ("/", "/Sessions", "/Privileges", "/History", "/Warnings", "/Settings"):
+            web(route)
+        assert pid == psql(f"SELECT pid FROM pg_stat_activity WHERE pid={int(pid)}"), "Observer terminated fixture session"
+        assert fixture_dump() == before, "Observer altered schema, data, roles, ACL or settings"
+        print(f"PASS active session PID {pid} and read-only observation fingerprint {before}", flush=True)
+        session.communicate(timeout=50)
+        assert session.returncode == 0
+    finally:
+        if session.poll() is None:
+            session.terminate()
+            session.communicate(timeout=5)
+
+    assert "Профиль не активирован" in activate(host=""), "Blank host was not rejected"
+    rejected = activate(role="demo_limited", password=FORM_SECRET)
+    assert "Профиль не активирован" in rejected and FORM_SECRET not in rejected
+    assert "(роль demo_observer)" in html.unescape(web("/"))
+    assert "Профиль не активирован" in activate(role="demo_admin", password="demo-admin")
+    activate(role="demo_limited", password="demo-limited")
+    wait_for("limited profile", lambda: health("available", "available", False))
+    assert "Расширенная статистика не подтверждена" in html.unescape(web("/Sessions"))
+    activate()
+    wait_for("original profile restored", lambda: health("available", "available", True))
+    def limited_session_history():
+        rows = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History")), re.S)
+        return all(any(label in row and "demo_limited" in row for row in rows)
+                   for label in ("Подключение", "Завершение сеанса", "Ошибка входа"))
+    wait_for("connection, disconnect and invalid login history", limited_session_history)
+    wait_for("configured address warning", lambda: "unknown-address" in web("/Warnings"))
+    print("PASS invalid/empty/superuser form rejected; limited/full profile and connection history; address rule", flush=True)
+
+    psql(f"CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.evidence (id integer, note text); "
+         f"INSERT INTO {SCHEMA}.evidence VALUES (1,'synthetic'); "
+         f"CREATE TABLE {SCHEMA}.discard (id integer);")
+    role = psql("SELECT oid FROM pg_roles WHERE rolname='demo_direct'")
+    privilege_page = f"/Privileges?role={role}"
+    psql(f"GRANT SELECT ON {SCHEMA}.evidence TO demo_direct")
+    wait_for("GRANT in snapshot", lambda: "<strong>SELECT</strong>" in object_row(web(privilege_page), SCHEMA + ".evidence"))
+    assert psql(f"SELECT has_table_privilege('demo_direct','{SCHEMA}.evidence','SELECT')") == "t"
+    psql(f"REVOKE SELECT ON {SCHEMA}.evidence FROM demo_direct")
+    wait_for("REVOKE in snapshot", lambda: (row := object_row(web(privilege_page), SCHEMA + ".evidence")) and
+             "<strong>SELECT</strong>" not in row)
+    assert psql(f"SELECT has_table_privilege('demo_direct','{SCHEMA}.evidence','SELECT')") == "f"
+    wait_for("GRANT and REVOKE in history", lambda: "<td>GRANT</td>" in web("/History") and "<td>REVOKE</td>" in web("/History"))
+    assert "role-or-privilege-change" in web("/Warnings")
+    print("PASS GRANT/REVOKE snapshot and history agree with native PostgreSQL check", flush=True)
+
+    psql(f"UPDATE {SCHEMA}.evidence SET note='{SQL_ONLY} DROP TABLE WHERE' WHERE id=1 /* TRUNCATE */")
+    psql(f"UPDATE {SCHEMA}.evidence SET note='synthetic' /* WHERE id=1 */")
+    psql(f"DROP TABLE {SCHEMA}.discard")
+    wait_for("explained warnings", lambda: all(s in web("/Warnings") for s in (SCHEMA + ".evidence", "wide-update", "drop-or-truncate")))
+    activate(database="demo_other")
+    wait_for("second database", lambda: health("available", "available", True) and "<strong>demo_other</strong>" in web("/History"))
+    assert SCHEMA not in web("/History") and SCHEMA not in web("/Warnings") and SCHEMA not in web("/Privileges")
+    activate()
+    wait_for("restored database", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
+    print("PASS second database cannot see first database's snapshot, history or warnings", flush=True)
+
+    compose("stop", "loki")
+    wait_for("Loki unavailable with PostgreSQL fresh", lambda: health("available", "unavailable", True))
+    assert "Показаны только уже сохранённые" in html.unescape(web("/History"))
+    psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
+    compose("start", "loki")
+    wait_for("recovery and backlog", lambda: health("available", "available", True) and SCHEMA + ".backlog" in web("/History"))
+    print("PASS independent Loki outage and catch-up of a fixture created during outage", flush=True)
+
+    compose("stop", "postgres")
+    wait_for("stale PostgreSQL with Loki available", lambda: health("unavailable", "available", True))
+    assert "Снимок устарел" in html.unescape(web("/Privileges"))
+    compose("start", "postgres")
+    wait_for("PostgreSQL recovered", lambda: health("available", "available", True))
+    print("PASS PostgreSQL outage keeps prior snapshot visibly stale while Loki remains available", flush=True)
+
+    with tempfile.TemporaryDirectory() as work:
+        compose("stop", "auditor")
+        records = sqlite_evidence(work)
+        target = [rule for _, obj, cmd, rule, _ in records if obj == SCHEMA + ".evidence" and cmd == "UPDATE"]
+        assert len(target) == 2 and set(target) == {None, "wide-update"}, target
+        assert sum(rule == "drop-or-truncate" for _, _, _, rule, _ in records) == 1
+        assert any(obj == SCHEMA + ".backlog" for _, obj, _, _, _ in records)
+        compose("start", "auditor")
+        wait_for("Auditor restart and persisted warnings", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
+        compose("stop", "auditor")
+        assert sqlite_evidence(work) == records, "Replayed overlap changed persisted event/warning rows"
+        compose("start", "auditor")
+    assert FORM_SECRET not in compose("logs", "--no-color", "auditor").stdout
+    wait_for("Auditor ready after evidence capture", lambda: health("available", "available", True))
+    print("PASS scoped UPDATE does not warn, wide UPDATE and DROP do; SQLite/log privacy and replay idempotence", flush=True)
+    print(f"Full acceptance passed ({SCHEMA}); disposable objects kept for UI inspection.", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        compose("start", "postgres", "loki", "auditor", check=False)

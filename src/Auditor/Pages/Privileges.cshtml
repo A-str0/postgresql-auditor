@@ -1,0 +1,68 @@
+@page
+@model PrivilegesModel
+@{ ViewData["Title"] = "Права"; }
+<h1>Права</h1>
+<p>Роли и членство — кластер; ACL объектов — только подключённая БД. Показаны объектные ACL и источники, не полный доступ к данным: RLS, права столбцов, последовательности, функции, сочетание со схемными правами и переходы SET ROLE не вычисляются.</p>
+@if (Model.View.Snapshot is { Privileges: { } rights } snapshot)
+{
+    <p>База: <strong>@Model.View.Lease?.Profile.Database</strong>. Снимок: @snapshot.ReadAt.ToString("u").</p>
+    @if (Model.View.Postgres.Status != "available") { <p class="notice">Снимок устарел: PostgreSQL недоступен.</p> }
+    <h2>Роли</h2>
+    <div class="table"><table>
+    <thead><tr><th>Роль</th><th>LOGIN</th><th>SUPERUSER</th><th>INHERIT по умолчанию</th><th>CREATEROLE</th><th>CREATEDB</th><th>REPLICATION</th><th>BYPASSRLS</th><th>Лимит соединений</th></tr></thead>
+    <tbody>@foreach (var role in rights.Roles)
+    {
+        <tr><th><a asp-page="/Privileges" asp-route-role="@role.Oid">@role.Name</a></th><td>@role.CanLogin</td><td>@role.Superuser</td><td>@role.InheritDefault</td><td>@role.CreateRole</td><td>@role.CreateDatabase</td><td>@role.Replication</td><td>@role.BypassRls</td><td>@role.ConnectionLimit</td></tr>
+    }</tbody></table></div>
+    <h2>Членство</h2>
+    <p>При расчёте наследования используются параметры связи INHERIT, а не наличие членства или атрибут роли по умолчанию.</p>
+    <div class="table"><table>
+    <thead><tr><th>Участник</th><th>Член роли</th><th>Выдал</th><th>INHERIT</th><th>SET</th><th>ADMIN</th></tr></thead>
+    <tbody>@foreach (var member in rights.Memberships)
+    {
+        <tr><td>@rights.RoleName(member.Member)</td><td>@rights.RoleName(member.GrantedRole)</td><td>@(member.Implicit ? "неявно: владелец БД" : rights.RoleName(member.Grantor))</td><td>@member.Inherit</td><td>@member.Set</td><td>@member.Admin</td></tr>
+    }</tbody></table></div>
+    <h2>Объекты и ACL</h2>
+    <form method="get">
+        <label for="role">Источники прав для роли</label>
+        <select id="role" name="role">
+        @foreach (var role in rights.Roles) { <option value="@role.Oid" selected="@(role == Model.Selected)">@role.Name</option> }
+        </select> <button type="submit">Показать</button>
+    </form>
+    <div class="table"><table>
+    <thead><tr><th>Объект</th><th>Владелец</th><th>ACL (* — с правом выдачи)</th><th>Права роли @Model.Selected?.Name и их источники</th></tr></thead>
+    <tbody>@foreach (var target in rights.Objects)
+    {
+        <tr><th>@PrivilegesModel.KindLabel(target.Kind): @target.QualifiedName</th><td>@rights.RoleName(target.Owner)</td>
+        <td>@(target.BuiltInAcl ? "Встроенный ACL по умолчанию" : "Явный ACL")
+        @foreach (var grant in target.Acl)
+        {
+            <div>@rights.RoleName(grant.Grantee): @(grant.Privilege + (grant.Grantable ? "*" : "")) (выдал @rights.RoleName(grant.Grantor))</div>
+        }
+        </td><td>
+        @if (Model.Selected is { } selected)
+        {
+            var effective = target.SupportedPrivileges.Select(p => (Privilege: p, Origins: rights.Origins(selected.Oid, target, p))).Where(p => p.Origins.Count > 0).ToArray();
+            @if (effective.Length == 0) { <span>Нет поддерживаемых объектных прав</span> }
+            @foreach (var item in effective)
+            {
+                <div><strong>@item.Privilege</strong>: @string.Join("; ", item.Origins.Select(g => PrivilegesModel.OriginLabel(rights, g)))</div>
+            }
+        }
+        </td></tr>
+    }</tbody></table></div>
+    <h2>Настройки для будущих объектов</h2>
+    <p>Настройки ALTER DEFAULT PRIVILEGES отделены от ACL существующих объектов.</p>
+    @if (rights.FutureGrants.Count == 0) { <p>Настроек нет.</p> }
+    else
+    {
+        <div class="table"><table>
+        <thead><tr><th>Создающая роль</th><th>Схема</th><th>Будущий объект</th><th>Настройка</th></tr></thead>
+        <tbody>@foreach (var rule in rights.FutureGrants)
+        {
+            <tr><td>@rights.RoleName(rule.Owner)</td><td>@(rule.Schema ?? "Все схемы")</td><td>@PrivilegesModel.FutureKind(rule.ObjectType)</td>
+            <td>@(rule.Grant is { } grant ? $"{rights.RoleName(grant.Grantee)}: {grant.Privilege}{(grant.Grantable ? "*" : "")} (выдал {rights.RoleName(grant.Grantor)})" : "Пустой ACL")</td></tr>
+        }</tbody></table></div>
+    }
+}
+else { <p>Снимок ещё не получен.</p> }

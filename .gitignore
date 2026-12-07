@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/TestResults/
+.superpowers/
+*.db
+*.db-shm
+*.db-wal
+.env
+
+docs/superpowers/
