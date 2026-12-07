@@ -27,9 +27,18 @@ public sealed class PostgresMonitor(ProfileState state, PostgresSource postgres,
             {
                 startup = null;
                 using var ct = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lease.Cancelled);
-                try { state.PublishPostgres(lease, await postgres.ReadSessionsAsync(lease.Profile, ct.Token)); }
+                try
+                {
+                    await using var connection = await postgres.OpenAsync(lease.Profile, ct.Token);
+                    while (!ct.IsCancellationRequested)
+                    {
+                        state.PublishPostgres(lease, await PostgresSource.ReadSessionsAsync(connection, ct.Token));
+                        await Task.Delay(TimeSpan.FromSeconds(5), ct.Token);
+                    }
+                }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 catch (Exception) { state.PublishPostgres(lease, null); }
+                if (lease.Cancelled.IsCancellationRequested) continue;
             }
             await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
         }

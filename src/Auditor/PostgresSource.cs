@@ -41,9 +41,8 @@ public sealed class PostgresSource(SslMode sslMode)
             throw new InvalidOperationException("Use a non-superuser observer account.");
     }
 
-    public async Task<PostgresSnapshot> ReadSessionsAsync(ConnectionProfile profile, CancellationToken ct)
+    internal static async Task<PostgresSnapshot> ReadSessionsAsync(NpgsqlConnection connection, CancellationToken ct)
     {
-        await using var connection = await OpenAsync(profile, ct);
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
         var sessions = new List<SessionSnapshot>();
         // The query text is never returned: pg_stat_activity can expose SQL containing credentials.
