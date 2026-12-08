@@ -12,7 +12,7 @@
 else if (Model.Database is { } database)
 {
     <div class="section-heading">
-        <p class="section-intro">База: <strong>@database</strong> · Новые записи первыми</p>
+        <p class="section-intro">База: <strong>@database</strong></p>
         @if (Model.EventId is not null || Model.SessionKey is not null) { <a asp-page="/History">К списку событий <span aria-hidden="true">→</span></a> }
     </div>
     @if (Model.EventId is null)

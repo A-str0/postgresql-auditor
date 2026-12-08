@@ -16,7 +16,7 @@ else if (!Model.AddressCheckEnabled) { <p class="section-intro">Контроль
     @if (Model.Evidence)
     {
         <p class="section-intro"><a asp-page="/Warnings" asp-all-route-data="Model.Routes(back: true)">К списку групп</a> · <code>@Model.GroupRule</code> · Роль: @(Model.GroupRole ?? "неизвестна") · Клиент: @(Model.GroupClient ?? "не указан")</p>
-        <p class="section-intro">События по фильтрам списка@(Model.Search is not null ? $": «{Model.Search}»" : "").</p>
+        @if (Model.Search is not null) { <p class="section-intro">Поиск: «@Model.Search»</p> }
     }
     else
     {
