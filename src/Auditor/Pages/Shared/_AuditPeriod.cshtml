@@ -1,0 +1,38 @@
+@model AuditPeriodPage
+<nav class="range-selector" aria-label="Период истории">
+    @foreach (var period in AuditPeriod.Choices)
+    {
+        <a asp-page="@(ViewContext.RouteData.Values["page"] as string)" asp-route-range="@period.Key" aria-current="@(period == Model.Period ? "true" : null)">@period.Label</a>
+    }
+</nav>
+<p class="history-meta"><strong>@Model.View.Lease?.Profile.Database</strong> · <time datetime="@Model.Window.Start.ToString("O")">@Model.Window.Start.ToString("dd.MM HH:mm")</time> – <time datetime="@Model.Window.End.ToString("O")">@Model.Window.End.ToString("dd.MM HH:mm")</time> UTC</p>
+@if (Model.HistoryError is { } error)
+{
+    <p class="notice" role="status">@error</p>
+}
+else if (Model.View.Lease is null)
+{
+    <p class="surface empty-state">Нет активного профиля. <a asp-page="/Settings">Настроить подключение</a></p>
+}
+else if (Model.Dashboard is null)
+{
+    <p class="surface empty-state">Для активного профиля не настроен соответствующий поток Loki. <a asp-page="/Index">Проверить источники</a></p>
+}
+else
+{
+    @if (Model.HistoryDelayed)
+    {
+        var source = Model.View.Loki;
+        var status = source.Status == "available" && IndexModel.IsStale(source, Model.Window.End) ? "чтение устарело" : IndexModel.Status(source.Status);
+        <p class="notice">Loki: @status. @source.Detail Показаны только уже сохранённые данные.</p>
+    }
+    @if (Model.Dashboard.CollectedThrough is { } through)
+    {
+        <p class="history-meta">Позиция чтения Loki: <time datetime="@through.ToString("O")">@through.ToString("dd.MM HH:mm:ss") UTC</time>.</p>
+    }
+    <p class="history-meta">Ноль сохранённых записей не доказывает отсутствие активности. Позиция чтения Loki не гарантирует полноту данных за выбранный период.</p>
+    @if (!Model.HistoryConfirmed)
+    {
+        <p class="surface empty-state">История ещё не подтверждена: нет сохранённых событий за этот период или успешно обработанного окна Loki.</p>
+    }
+}

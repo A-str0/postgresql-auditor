@@ -99,6 +99,11 @@ services:
       Auditor__Loki__PostgresHost: postgres
       Auditor__Loki__PostgresPort: 5432
       Auditor__Grafana__DashboardUrl: http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}/d/postgres-audit-demo
+      Auditor__Grafana__ExploreUrl: http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}/explore
+      Auditor__Grafana__OrgId: 1
+      Auditor__Grafana__LokiDatasourceUid: demo-loki
+      Auditor__Grafana__LokiUrl: http://loki:3100
+      Auditor__Grafana__LokiSource: demo
       Auditor__SensitiveTables__0__Database: demo
       Auditor__SensitiveTables__0__Schema: fixture
       Auditor__SensitiveTables__0__Table: sample

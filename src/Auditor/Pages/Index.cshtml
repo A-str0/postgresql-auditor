@@ -2,7 +2,6 @@
 @model IndexModel
 @{
     ViewData["Title"] = "Обзор";
-    var numbers = System.Globalization.CultureInfo.GetCultureInfo("ru-RU");
 }
 <section class="page-heading overview-heading" aria-labelledby="overview-title">
     <div>
@@ -17,10 +16,14 @@
         }
     </div>
     <div class="overview-actions">
-        <a class="button secondary" asp-page="/Index" asp-route-range="@Model.Range.Key">Обновить</a>
+        @if (Model.View.Lease is not null)
+        {
+            <a class="button" asp-page="/Warnings">Открыть предупреждения</a>
+            <a class="button secondary" asp-page="/Settings">Настройки</a>
+        }
         @if (Model.GrafanaLink is { } grafana)
         {
-            <a class="button secondary" href="@grafana" target="_blank" rel="noopener noreferrer">Grafana <span aria-hidden="true">↗</span><span class="sr-only"> (новая вкладка)</span></a>
+            <a class="button secondary" href="@grafana" target="_blank" rel="noopener noreferrer">Открыть Grafana <span aria-hidden="true">↗</span><span class="sr-only"> (новая вкладка)</span></a>
         }
     </div>
 </section>
@@ -30,7 +33,7 @@
     <div class="source-grid">
         @foreach (var (name, source) in new[] { ("PostgreSQL", Model.View.Postgres), ("Loki", Model.View.Loki) })
         {
-            var stale = IndexModel.IsStale(source, Model.Window.End);
+            var stale = IndexModel.IsStale(source, Model.Now);
             var status = source.Status == "available" && stale ? "Данные устарели" : IndexModel.Status(source.Status);
             var tone = source.Status == "available" && !stale && source.Detail is null ? "ok"
                 : source.Status == "unavailable" ? "danger" : "pending";
@@ -46,165 +49,5 @@
                 @if (source.Detail is not null) { <p class="source-detail">@source.Detail</p> }
             </article>
         }
-        <article class="source-item">
-            <div class="source-heading"><h3>Сеансы в выбранной БД</h3><a asp-page="/Sessions" asp-route-scope="database">К сеансам <span aria-hidden="true">→</span></a></div>
-            @if (Model.View.Snapshot is { } snapshot)
-            {
-                var sessions = snapshot.Sessions.Where(session => session.Database == Model.View.Lease?.Profile.Database).ToArray();
-                <p class="session-value"><strong>@sessions.Count(session => session.State == "active")</strong> <span>выполняют запрос · @sessions.Length подключено</span></p>
-                @if (!Model.PostgresFresh || !snapshot.Coverage.FullStatistics)
-                {
-                    <p class="source-detail">@(!Model.PostgresFresh ? "Последний снимок устарел. " : "")@(!snapshot.Coverage.FullStatistics ? "Видимость ограничена." : "")</p>
-                }
-            }
-            else
-            {
-                <p class="source-detail">Снимок ещё не получен; число сеансов неизвестно.</p>
-            }
-        </article>
     </div>
 </section>
-
-<section aria-labelledby="activity-title" class="section-block overview-section">
-    <div class="section-heading history-heading">
-        <h2 id="activity-title">Активность за период</h2>
-        <nav class="range-selector" aria-label="Период истории">
-            @foreach (var range in IndexModel.Ranges)
-            {
-                <a asp-page="/Index" asp-route-range="@range.Key" aria-current="@(range == Model.Range ? "true" : null)">@range.Label</a>
-            }
-        </nav>
-    </div>
-    <p class="history-meta"><time datetime="@Model.Window.Start.ToString("O")">@Model.Window.Start.ToString("dd.MM HH:mm")</time> – <time datetime="@Model.Window.End.ToString("O")">@Model.Window.End.ToString("dd.MM HH:mm")</time> UTC <span>· Интервал @Model.Range.BucketLabel</span></p>
-    @if (Model.HistoryError is { } error)
-    {
-        <p class="notice" role="status">@error Показатели истории не загружены.</p>
-    }
-    else if (Model.Dashboard is not { } dashboard)
-    {
-        <div class="surface empty-state"><strong>История недоступна</strong><p>Нужен активный профиль и соответствующий ему поток Loki.</p></div>
-    }
-    else if (dashboard.CollectedThrough is null && !Model.HasRecordedEvents)
-    {
-        <div class="surface empty-state"><strong>История ещё не подтверждена</strong><p>Нет ни сохранённых событий, ни успешно обработанного окна Loki для этого профиля.</p></div>
-    }
-    else
-    {
-        @if (Model.HistoryDelayed)
-        {
-            <p class="notice">Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные.</p>
-        }
-        @if (Model.HasRecordedEvents)
-        {
-            <div class="chart-grid">
-            @foreach (var (series, index) in Model.Series.Select((series, index) => (series, index)))
-            {
-                var chartId = $"metric-{index}";
-                var chartDescription = series.Unit is null ? $"{chartId}-summary" : $"{chartId}-summary {chartId}-unit";
-                <figure class="chart @series.Color">
-                    <figcaption><span class="metric-label" id="@chartId">@series.Label</span><strong data-count="@series.Total">@series.Total.ToString("N0", numbers)</strong></figcaption>
-                    <div class="plot">
-                        <div class="plot-axis" aria-hidden="true"><span>@Math.Max(series.Peak, 1)</span><span>0</span></div>
-                        <svg viewBox="0 0 240 62" preserveAspectRatio="none" role="img" aria-labelledby="@chartId" aria-describedby="@chartDescription">
-                            <line x1="0" y1="1" x2="240" y2="1" class="plot-gridline" />
-                            <line x1="0" y1="61" x2="240" y2="61" class="plot-gridline" />
-                            @for (var i = 0; i < series.Values.Count; i++)
-                            {
-                                var count = series.Values[i];
-                                if (count == 0) continue;
-                                var height = Math.Max(1, count * 58 / series.Peak);
-                                <rect x="@(i * 20 + 3)" y="@(61 - height)" width="14" height="@height" rx="2"><title>@Model.Window.BucketStart(i).ToString("HH:mm")–@Model.Window.BucketStart(i + 1).ToString("HH:mm") UTC: @count</title></rect>
-                            }
-                        </svg>
-                    </div>
-                    <div class="plot-time" aria-hidden="true"><span>@Model.Window.Start.ToString("HH:mm")</span><span>@Model.Window.End.ToString("HH:mm")</span></div>
-                    <p class="sr-only" id="@(chartId)-summary">@(series.Total == 0 ? "Нет сохранённых записей" : $"Пик: {series.Peak} за {Model.Range.BucketLabel}")</p>
-                    @if (series.Unit is { } unit)
-                    {
-                        <p class="sr-only" id="@(chartId)-unit">@unit</p>
-                    }
-                </figure>
-            }
-            </div>
-            <details class="chart-values disclosure">
-                <summary>Значения по интервалам</summary>
-                <p class="history-meta">«Подозрительные SQL-события» считает события, «Предупреждения» — срабатывания правил.</p>
-                <div class="table" role="region" aria-label="Активность по интервалам UTC" tabindex="0">
-                    <table>
-                        <caption class="sr-only">Сохранённые записи: ноль не подтверждает отсутствие активности</caption>
-                        <thead><tr><th scope="col">Начало (UTC)</th>@foreach (var series in Model.Series) { <th scope="col">@series.Label</th> }</tr></thead>
-                        <tbody>
-                        @for (var i = 0; i < AuditDashboardWindow.BucketCount; i++)
-                        {
-                            <tr><th scope="row">@Model.Window.BucketStart(i).ToString("dd.MM HH:mm")</th>@foreach (var series in Model.Series) { <td>@series.Values[i]</td> }</tr>
-                        }
-                        </tbody>
-                    </table>
-                </div>
-            </details>
-        }
-        else
-        {
-            <div class="surface empty-state"><strong>Нет сохранённых событий за этот период</strong><p>Попробуйте выбрать другой период.</p></div>
-        }
-    }
-</section>
-
-@if (Model.Dashboard is { } roleDashboard)
-{
-    <section class="section-block overview-section" aria-labelledby="top-roles">
-        <h2 id="top-roles">Топ ролей по DDL/DML · @Model.Range.Label</h2>
-        <p class="sr-only" id="top-roles-unit">Сохранённые записи pgAudit классов DDL и WRITE, не число SQL-операторов.</p>
-        @if (roleDashboard.TopRoles.Count > 0)
-        {
-            <div class="table" role="region" aria-labelledby="top-roles" aria-describedby="top-roles-unit" tabindex="0"><table>
-                <thead><tr><th scope="col">Роль</th><th scope="col">DDL</th><th scope="col">WRITE</th><th scope="col">Всего записей</th></tr></thead>
-                <tbody>@foreach (var role in roleDashboard.TopRoles)
-                {
-                    <tr><th scope="row" class="identifier">@role.Role</th><td>@role.DdlRecords</td><td>@role.WriteRecords</td><td>@role.Total</td></tr>
-                }</tbody>
-            </table></div>
-        }
-        else { <p class="surface empty-state">Нет подходящих сохранённых записей за этот период.</p> }
-    </section>
-}
-
-<section aria-labelledby="recent-title" class="section-block overview-section">
-    <div class="section-heading">
-        <h2 id="recent-title">Недавние предупреждения</h2>
-        <a asp-page="/Warnings" asp-route-view="all">Все предупреждения <span aria-hidden="true">→</span></a>
-    </div>
-    @if (Model.Dashboard?.RecentWarnings is { Count: > 0 } warnings)
-    {
-        <ul class="warning-list">
-        @foreach (var warning in warnings)
-        {
-            var item = warning.Event;
-            <li>
-                <time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("dd.MM HH:mm:ss") UTC</time>
-                <div><strong>@warning.Reason</strong><div class="warning-context">@item.KindLabel · @item.Role @item.Command @item.ObjectName</div></div>
-                <a asp-page="/History" asp-route-id="@item.Id">Событие <span class="sr-only">@item.KindLabel от @item.OccurredAt.ToString("u")</span><span aria-hidden="true">→</span></a>
-            </li>
-        }
-        </ul>
-    }
-    else
-    {
-        <div class="surface empty-state"><p>@(Model.Dashboard?.CollectedThrough is null ? "Нельзя проверить предупреждения без подтверждённой истории." : "Нет предупреждений этого вида за выбранный период.")</p></div>
-    }
-</section>
-
-<details class="surface disclosure section-block">
-    <summary>Как читать данные</summary>
-    <div class="coverage-detail">
-        @if (Model.Dashboard?.CollectedThrough is { } through)
-        {
-            <p>Позиция чтения Loki: <time datetime="@through.ToString("O")">@through.ToString("dd.MM HH:mm:ss") UTC</time>.</p>
-        }
-        <p>В недавних предупреждениях скрыты успешные входы с IP вне списка доверенных. Они доступны в полном списке.</p>
-        <p>Пустой график не доказывает отсутствие активности. Позиция чтения Loki не гарантирует полноту событий PostgreSQL. Лимит хранения для всех профилей: до @Model.Retention.MaxAgeDays дн. и до @Model.Retention.MaxEvents.ToString("N0", numbers) событий.</p>
-        <p>Статистика других сеансов: @(Model.View.Snapshot?.Coverage.FullStatistics == true ? "роль статистики и track_activities наблюдаются" : "расширенный доступ не подтверждён").</p>
-        <p>Настройки журналирования: @(Model.View.Snapshot?.Coverage.AuditSettingsObserved == true ? "наблюдаются jsonlog, pgAudit и настройки событий подключений" : "не подтверждены для наблюдателя"). Даже подтверждённые настройки не доказывают полноту доставки.</p>
-        <p>Grafana, если настроена, показывает строки Loki независимо от SQLite; набор БД, времена записи и числа могут отличаться. Снимки и история показаны отдельно: совпадения PID недостаточно для связи.</p>
-    </div>
-</details>

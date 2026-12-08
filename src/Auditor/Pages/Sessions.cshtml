@@ -1,8 +1,8 @@
 @page
 @model SessionsModel
-@{ ViewData["Title"] = "Сессии"; }
+@{ ViewData["Title"] = "Сеансы"; }
 <div class="page-heading">
-    <h1>Сессии</h1>
+    <h1>Сеансы</h1>
 </div>
 @if (Model.View.Snapshot is { } snapshot)
 {
@@ -27,10 +27,10 @@
     {
         <p class="table-hint" id="sessions-scroll">На узком экране таблицу можно прокрутить вправо.</p>
         <div class="table" tabindex="0" role="region" aria-label="Видимые сеансы" aria-describedby="sessions-scroll"><table class="wide-table">
-        <thead><tr><th scope="col">PID</th><th scope="col">Начало (UTC)</th><th scope="col">Роль</th><th scope="col">БД</th><th scope="col">Клиент</th><th scope="col">Состояние</th><th scope="col">Активность</th><th scope="col">История</th></tr></thead>
+        <thead><tr><th scope="col">PID</th><th scope="col">Начало (UTC)</th><th scope="col">Роль</th><th scope="col">БД</th><th scope="col">Клиент</th><th scope="col">Приложение (недоверенная метка)</th><th scope="col">Состояние</th><th scope="col">Активность</th><th scope="col">История</th></tr></thead>
         <tbody>@foreach (var row in sessions)
         {
-            <tr><th scope="row" class="num">@row.Pid</th><td class="date-cell">@row.StartedAt.ToString("u")</td><td class="identifier">@(row.Role ?? "—")</td><td class="identifier">@(row.Database ?? "—")</td><td>@(row.Client?.ToString() ?? "—")</td><td>@(row.State ?? "—")</td><td>@row.Activity</td><td>
+            <tr><th scope="row" class="num">@row.Pid</th><td class="date-cell">@row.StartedAt.ToString("u")</td><td class="identifier">@(row.Role ?? "—")</td><td class="identifier">@(row.Database ?? "—")</td><td>@(row.Client?.ToString() ?? "—")</td><td class="identifier">@(row.ApplicationName ?? "—")</td><td>@(row.State ?? "—")</td><td>@row.Activity</td><td>
                 @if (Model.HistoryLinks.TryGetValue(row.Pid, out var session))
                 {
                     <a asp-page="/History" asp-route-session="@session">События сеанса</a>

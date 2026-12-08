@@ -14,12 +14,8 @@ public sealed record AuditPage<T>(IReadOnlyList<T> Items, bool HasNext)
     public const int Size = 50;
 }
 
-public sealed record AuditWarningGroup(AuditWarning Latest, int Count, long FirstTimestampNs)
-{
-    public DateTimeOffset FirstOccurredAt => DateTimeOffset.UnixEpoch.AddTicks(FirstTimestampNs / 100);
-}
-
-public sealed record AuditWarningFilter(string? Rule = null, string? Role = null, IPAddress? Client = null, long? SinceNs = null, bool ExactGroup = false, long? UntilNs = null, string? Query = null, bool Focus = false);
+public sealed record AuditWarningFilter(string? Rule = null, long? SinceNs = null, long? UntilNs = null,
+    string? Query = null, bool Focus = false);
 
 internal sealed record AuditHistoryCursor(long NextNs, long? LastRejectedAuditNs);
 
@@ -206,18 +202,31 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     public async Task<AuditPage<AuditEvent>> ReadEventsAsync(string scope, string database, string? id, CancellationToken ct,
-        int page = 1, string? sessionKey = null, AuditEventKind? kind = null, bool hideRoutine = false)
+        int page = 1, string? sessionKey = null, AuditEventKind? kind = null, bool hideRoutine = false, AuditDdlFilter? ddl = null)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, application_name, pgaudit_class
+            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, application_name, pgaudit_class, session_key
             FROM events WHERE source_key = $scope AND database_name = $database
             """;
         if (id is not null) { command.CommandText += " AND id = $id"; Add(command, "$id", id); }
         if (sessionKey is not null) { command.CommandText += " AND session_key = $session"; Add(command, "$session", sessionKey); }
         if (kind is not null) { command.CommandText += " AND kind = $kind"; Add(command, "$kind", (int)kind.Value); }
-        if (hideRoutine && id is null && sessionKey is null && kind is null)
+        if (ddl is not null)
+        {
+            command.CommandText += " AND " + DdlRecordsInWindow + " AND role = $role";
+            Add(command, "$role", ddl.Role);
+            Add(command, "$statement", (int)AuditEventKind.Statement);
+            Add(command, "$start", ddl.StartNs);
+            Add(command, "$end", ddl.EndNs);
+            if (ddl.Category != AuditDdlFilter.Combined)
+            {
+                command.CommandText += " AND pgaudit_class = $category";
+                Add(command, "$category", ddl.Category);
+            }
+        }
+        if (hideRoutine && id is null && sessionKey is null && kind is null && ddl is null)
         {
             command.CommandText += " AND kind NOT IN ($connect, $disconnect)";
             Add(command, "$connect", (int)AuditEventKind.Connection);
@@ -245,26 +254,15 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         return AsPage(await ReadWarningRowsAsync(command, ct));
     }
 
-    public async Task<AuditPage<AuditWarningGroup>> ReadWarningGroupsAsync(string scope, string database, AuditWarningFilter filter,
-        CancellationToken ct, int page = 1)
+    public async Task<AuditWarning?> ReadWarningAsync(string scope, string database, string eventId, string rule, CancellationToken ct)
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
-        command.CommandText = "WITH ranked AS (" + WarningRows + """
-            , count(*) OVER warning_group AS event_count, min(e.time_ns) OVER warning_group AS first_ns,
-              row_number() OVER (warning_group ORDER BY e.time_ns DESC, e.id DESC) AS rank_in_group
-            """ + " " + WarningTarget + FilterWarnings(command, filter) + """
-             WINDOW warning_group AS (PARTITION BY w.rule, e.role, e.client)
-            ) SELECT * FROM ranked WHERE rank_in_group = 1
-            ORDER BY time_ns DESC, id DESC, rule LIMIT $limit OFFSET $offset
-            """;
+        command.CommandText = WarningRows + " " + WarningTarget + " AND e.id = $id AND w.rule = $rule";
         Add(command, "$scope", scope); Add(command, "$database", database);
-        AddPage<AuditWarningGroup>(command, page);
-        var groups = new List<AuditWarningGroup>();
+        Add(command, "$id", eventId); Add(command, "$rule", rule);
         await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            groups.Add(new(new(ReadEvent(reader), reader.GetString(12), reader.GetString(13)), reader.GetInt32(14), reader.GetInt64(15)));
-        return AsPage(groups);
+        return await reader.ReadAsync(ct) ? ReadWarning(reader) : null;
     }
 
     private static string FilterWarnings(SqliteCommand command, AuditWarningFilter? filter)
@@ -272,8 +270,6 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         if (filter is null) return "";
         var where = "";
         if (filter.Rule is not null) { where += " AND w.rule = $rule"; Add(command, "$rule", filter.Rule); }
-        if (filter.Role is not null || filter.ExactGroup) { where += " AND e.role IS $role"; Add(command, "$role", filter.Role); }
-        if (filter.ExactGroup) { where += " AND e.client IS $client"; Add(command, "$client", filter.Client?.ToString()); }
         if (filter.SinceNs is { } since) { where += " AND e.time_ns >= $since"; Add(command, "$since", since); }
         if (filter.UntilNs is { } until) { where += " AND e.time_ns < $until"; Add(command, "$until", until); }
         if (!string.IsNullOrEmpty(filter.Query))
@@ -286,8 +282,8 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             where += """
                  AND (instr(audit_fold(w.rule), $query) > 0 OR w.rule IN (SELECT value FROM json_each($matchedRules))
                       OR instr(audit_fold(w.reason), $query) > 0 OR instr(audit_fold(e.role), $query) > 0
-                      OR instr(audit_fold(e.client), $query) > 0 OR instr(audit_fold(e.command), $query) > 0
-                      OR instr(audit_fold(e.object_name), $query) > 0 OR instr(audit_fold(e.application_name), $query) > 0)
+                      OR instr(audit_fold(e.client), $query) > 0
+                      OR instr(audit_fold(e.object_name), $query) > 0)
                 """;
         }
         if (filter.Focus)
@@ -300,7 +296,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     private const string WarningRows = """
-        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, e.application_name, e.pgaudit_class, w.rule, w.reason
+        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, e.application_name, e.pgaudit_class, e.session_key, w.rule, w.reason
         """;
     private const string WarningTarget = """
         FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
@@ -310,9 +306,12 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     {
         var warnings = new List<AuditWarning>();
         await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) warnings.Add(new(ReadEvent(reader), reader.GetString(12), reader.GetString(13)));
+        while (await reader.ReadAsync(ct)) warnings.Add(ReadWarning(reader));
         return warnings;
     }
+
+    private static AuditWarning ReadWarning(SqliteDataReader reader) =>
+        new(ReadEvent(reader), reader.GetString(13), reader.GetString(14));
 
     public async Task<AuditDashboard> ReadDashboardAsync(string scope, string database, AuditDashboardWindow window, CancellationToken ct)
     {
@@ -351,11 +350,10 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
              ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
             """;
         var recent = await ReadWarningRowsAsync(command, ct);
-        command.CommandText = """
+        command.CommandText = $"""
             SELECT role, sum(pgaudit_class = 'DDL'), sum(pgaudit_class = 'WRITE')
             FROM events WHERE source_key = $scope AND database_name = $database
-              AND time_ns >= $start AND time_ns < $end AND kind = $statement
-              AND role IS NOT NULL AND pgaudit_class IN ('DDL', 'WRITE')
+              AND {DdlRecordsInWindow}
             GROUP BY role ORDER BY count(*) DESC, role LIMIT 10
             """;
         var topRoles = new List<AuditRoleActivity>();
@@ -365,6 +363,11 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         transaction.Commit();
         return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent, topRoles);
     }
+
+    private const string DdlRecordsInWindow = """
+        time_ns >= $start AND time_ns < $end AND kind = $statement
+        AND role IS NOT NULL AND pgaudit_class IN ('DDL', 'WRITE')
+        """;
 
     public async Task<IReadOnlySet<string>> FindSessionsAsync(string scope, string database, IReadOnlyList<string> keys, CancellationToken ct)
     {
@@ -399,7 +402,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     private static AuditEvent ReadEvent(SqliteDataReader reader) => new(reader.GetString(0), reader.GetInt64(1), (AuditEventKind)reader.GetInt32(2),
         Text(reader, 3), reader.GetString(4), IPAddress.TryParse(Text(reader, 5), out var ip) ? ip : null,
         Text(reader, 6), Text(reader, 7), Text(reader, 8), Text(reader, 9))
-        { ApplicationName = Text(reader, 10), PgAuditClass = Text(reader, 11) };
+        { ApplicationName = Text(reader, 10), PgAuditClass = Text(reader, 11), SessionKey = Text(reader, 12) };
 
     private static string? Text(SqliteDataReader reader, int index) => reader.IsDBNull(index) ? null : reader.GetString(index);
     private static SqliteParameter Add(SqliteCommand command, string name, object? value) => command.Parameters.AddWithValue(name, value ?? DBNull.Value);

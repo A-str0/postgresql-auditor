@@ -6,6 +6,8 @@ namespace Auditor;
 public sealed record SessionSnapshot(int Pid, DateTimeOffset StartedAt, string? Role, string? Database,
     IPAddress? Client, string? State, string Activity)
 {
+    public string? ApplicationName { get; init; }
+
     public string? HistoryKey(string scope) => PostgresSessionId.Format(Pid, StartedAt) is { } id
         ? PostgresSessionId.HistoryKey(scope, id) : null;
 }
@@ -51,7 +53,7 @@ public sealed class PostgresSource(SslMode sslMode)
                    CASE WHEN query IS NULL OR query = '<insufficient privilege>' THEN 'Недоступно'
                         WHEN query = '' THEN 'Нет описания'
                         WHEN state = 'active' THEN 'Выполняет запрос'
-                        ELSE 'Доступен предыдущий запрос (текст скрыт)' END
+                        ELSE 'Доступен предыдущий запрос (текст скрыт)' END, application_name
             FROM pg_catalog.pg_stat_activity
             WHERE backend_type = 'client backend' AND pid <> pg_catalog.pg_backend_pid() AND backend_start IS NOT NULL
             ORDER BY backend_start, pid
@@ -61,7 +63,10 @@ public sealed class PostgresSource(SslMode sslMode)
         {
             while (await reader.ReadAsync(ct))
                 sessions.Add(new(reader.GetInt32(0), reader.GetFieldValue<DateTimeOffset>(1), Text(reader, 2), Text(reader, 3),
-                    reader.IsDBNull(4) ? null : reader.GetFieldValue<IPAddress>(4), Text(reader, 5), reader.GetString(6)));
+                    reader.IsDBNull(4) ? null : reader.GetFieldValue<IPAddress>(4), Text(reader, 5), reader.GetString(6))
+                {
+                    ApplicationName = PostgresApplicationName.CompactLabelOrNull(Text(reader, 7))
+                });
         }
 
         const string coverageSql = """

@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.AspNetCore.WebUtilities;
 using Npgsql;
 
 namespace Auditor;
@@ -26,6 +29,37 @@ public sealed class AuditorOptions(IConfiguration configuration)
     public Uri? GrafanaDashboard => Uri.TryCreate(section["Grafana:DashboardUrl"], UriKind.Absolute, out var dashboard) &&
         dashboard.Scheme is "http" or "https" && dashboard.UserInfo.Length == 0 && dashboard.Query.Length == 0 &&
         dashboard.Fragment.Length == 0 ? dashboard : null;
+    public string? RawLogExploreLink(LokiOptions loki, AuditEvent auditEvent)
+    {
+        if (!Uri.TryCreate(section["Grafana:ExploreUrl"], UriKind.Absolute, out var explore) ||
+            explore.Scheme is not ("http" or "https") || explore.UserInfo.Length != 0 ||
+            explore.Query.Length != 0 || explore.Fragment.Length != 0 ||
+            !explore.AbsolutePath.EndsWith("/explore", StringComparison.Ordinal) ||
+            section["Grafana:LokiDatasourceUid"] is not { Length: > 0 and <= 40 } uid ||
+            !uid.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
+            !int.TryParse(section["Grafana:OrgId"], NumberStyles.None, CultureInfo.InvariantCulture, out var orgId) || orgId < 1 ||
+            !Uri.TryCreate(section["Grafana:LokiUrl"]?.TrimEnd('/') + "/", UriKind.Absolute, out var mappedLoki) ||
+            !string.Equals(mappedLoki.AbsoluteUri, loki.Url.AbsoluteUri, StringComparison.Ordinal) ||
+            !string.Equals(section["Grafana:LokiSource"], loki.Source, StringComparison.Ordinal)) return null;
+
+        var at = auditEvent.OccurredAt.ToUnixTimeMilliseconds();
+        const long radiusMs = 30_000;
+        var panes = JsonSerializer.Serialize(new
+        {
+            audit = new
+            {
+                datasource = uid,
+                queries = new[] { new { refId = "A", datasource = new { type = "loki", uid },
+                    expr = LokiClient.StreamSelector(loki.Source), queryType = "range", editorMode = "code" } },
+                range = new { from = (at - radiusMs).ToString(CultureInfo.InvariantCulture), to = (at + radiusMs).ToString(CultureInfo.InvariantCulture) }
+            }
+        });
+        return QueryHelpers.AddQueryString(explore.AbsoluteUri, new Dictionary<string, string?>
+        {
+            ["schemaVersion"] = "1", ["panes"] = panes, ["orgId"] = orgId.ToString(CultureInfo.InvariantCulture)
+        });
+    }
+
     public SslMode SslMode => section.GetValue("Postgres:SslMode", SslMode.VerifyFull);
 
     public LokiOptions? Loki => Uri.TryCreate(section["Loki:Url"]?.TrimEnd('/') + "/", UriKind.Absolute, out var url) &&

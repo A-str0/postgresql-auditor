@@ -1,0 +1,36 @@
+@page
+@model DdlRankingModel
+@{ ViewData["Title"] = "Топ DDL/DML"; }
+<div class="page-heading">
+    <h1>Топ DDL/DML</h1>
+    <p>До десяти ролей по числу сохранённых записей pgAudit классов DDL и WRITE. Это не число коммитов или затронутых строк.</p>
+</div>
+<partial name="_AuditPeriod" model="Model" />
+@if (Model.HistoryConfirmed && Model.Dashboard is { } dashboard)
+{
+    if (dashboard.TopRoles.Count == 0)
+    {
+        <p class="surface empty-state">Нет подходящих сохранённых записей за этот период.</p>
+    }
+    else
+    {
+        <p class="table-hint" id="ranking-scroll">На узком экране таблицу можно прокрутить вправо.</p>
+        <div class="table" role="region" aria-label="Рейтинг ролей по DDL/DML" aria-describedby="ranking-scroll" tabindex="0"><table>
+            <thead><tr><th scope="col">Роль</th><th scope="col">DDL</th><th scope="col">WRITE</th><th scope="col">Всего записей</th></tr></thead>
+            <tbody>@foreach (var role in dashboard.TopRoles)
+            {
+                <tr><th scope="row">@role.Role</th>
+                @foreach (var (category, count) in new[] { ("DDL", role.DdlRecords), ("WRITE", role.WriteRecords), (AuditDdlFilter.Combined, role.Total) })
+                {
+                    var label = category == AuditDdlFilter.Combined ? "DDL и WRITE" : category;
+                    <td>@if (count > 0)
+                    {
+                        <a asp-page="/History" asp-all-route-data="Model.HistoryRoutes(role.Role, category)" aria-label="@count записей, @label, роль @role.Role">@count</a>
+                    }
+                    else { <text>0</text> }</td>
+                }
+                </tr>
+            }</tbody>
+        </table></div>
+    }
+}

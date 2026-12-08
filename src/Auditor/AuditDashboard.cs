@@ -28,3 +28,11 @@ public sealed record AuditRoleActivity(string Role, int DdlRecords, int WriteRec
 }
 
 public sealed record AuditDashboard(IReadOnlyList<AuditBucket> Buckets, DateTimeOffset? CollectedThrough, IReadOnlyList<AuditWarning> RecentWarnings, IReadOnlyList<AuditRoleActivity> TopRoles);
+
+public sealed record AuditDdlFilter(string Role, string Category, long StartNs, long EndNs)
+{
+    public const string Combined = "ddl-dml";
+    public string Label => Category == Combined ? "DDL и WRITE" : Category;
+    public DateTimeOffset Start => DateTimeOffset.UnixEpoch.AddTicks(StartNs / 100);
+    public DateTimeOffset End => DateTimeOffset.UnixEpoch.AddTicks(EndNs / 100);
+}

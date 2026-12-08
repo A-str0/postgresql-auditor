@@ -1,21 +1,52 @@
 @page
 @model HistoryModel
-@{ ViewData["Title"] = "История"; }
+@{
+    ViewData["Title"] = "История";
+    if (Model.WarningReturn is not null) ViewData["WarningContext"] = true;
+}
 <div class="page-heading">
-    <h1>@(Model.EventId is not null ? "Событие аудита" : Model.SessionKey is not null ? "История сеанса" : "История событий")</h1>
+    <h1>@(Model.WarningReturn is not null ? "Срабатывание правила" : Model.EventId is not null ? "Событие аудита" : Model.SessionKey is not null ? "История сеанса" : "История событий")</h1>
 </div>
+@if (Model.WarningReturn is { } search)
+{
+    <p><a asp-page="/Warnings" asp-all-route-data="search.Routes(search.PageNumber)">К результатам поиска</a></p>
+}
 @if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null || IndexModel.IsStale(source, DateTimeOffset.UtcNow)))
 {
     <p class="notice">Loki: @(source.Status == "available" && IndexModel.IsStale(source, DateTimeOffset.UtcNow) ? "чтение устарело" : IndexModel.Status(source.Status)). @source.Detail Показаны только уже сохранённые события.</p>
 }
 @if (Model.Error is not null) { <p class="notice" role="status">@Model.Error</p> }
+else if (Model.WarningReturn is not null && Model.SelectedWarning is null)
+{
+    <p class="surface empty-state">Предупреждение недоступно: запись не найдена среди сохранённых срабатываний активной цели.</p>
+}
 else if (Model.Database is { } database)
 {
+    @if (Model.SelectedWarning is { } warning)
+    {
+        <section class="section-block">
+            <h2>Причина предупреждения</h2>
+            <p><strong>@warning.Reason</strong> <code>@warning.Rule</code></p>
+            @if (warning.Rule is AuditRules.WideUpdate or AuditRules.WideDelete)
+            {
+                <p class="section-intro">Отсутствие WHERE не подтверждает число затронутых строк или коммит.</p>
+            }
+        </section>
+        <h2>Запись аудита</h2>
+    }
     <div class="section-heading">
         <p class="section-intro">База: <strong>@database</strong></p>
-        @if (Model.EventId is not null || Model.SessionKey is not null) { <a asp-page="/History">К списку событий <span aria-hidden="true">→</span></a> }
+        @if (Model.WarningReturn is null && (Model.EventId is not null || Model.SessionKey is not null)) { <a asp-page="/History">К списку событий <span aria-hidden="true">→</span></a> }
     </div>
-    @if (Model.EventId is null)
+    @if (Model.DdlFilter is { Filter: var ddl })
+    {
+        <p class="section-intro">Роль: <strong>@ddl.Role</strong> · pgAudit: @ddl.Label ·
+            от <time datetime="@ddl.Start.ToString("O")">@ddl.Start.ToString("u")</time> (включительно)
+            до <time datetime="@ddl.End.ToString("O")">@ddl.End.ToString("u")</time> (не включено).
+            <a asp-page="/History">Сбросить фильтр</a>
+        </p>
+    }
+    else if (Model.EventId is null)
     {
         <form method="get" class="filter-bar" aria-label="Фильтр истории">
             @if (Model.SessionKey is not null) { <input type="hidden" name="session" value="@Model.SessionKey"> }
@@ -39,17 +70,22 @@ else if (Model.Database is { } database)
     {
         <p class="table-hint" id="history-scroll">На узком экране таблицу можно прокрутить вправо.</p>
         <div class="table" tabindex="0" role="region" aria-label="Записи аудита" aria-describedby="history-scroll"><table class="wide-table">
-        <thead><tr><th scope="col">Время (UTC)</th><th scope="col">Тип</th><th scope="col">Роль</th><th scope="col">Клиент</th><th scope="col">application_name</th><th scope="col">Сеанс журнала</th><th scope="col">Команда</th><th scope="col">Объект</th><th scope="col">Разбор</th></tr></thead>
+        <thead><tr><th scope="col">Время (UTC)</th><th scope="col">Тип</th><th scope="col">Роль</th><th scope="col">Клиент</th><th scope="col">application_name (недоверенная метка)</th><th scope="col">Сеанс журнала</th>@if (Model.DdlFilter is not null) { <th scope="col">Класс pgAudit</th> }<th scope="col">Команда</th><th scope="col">Объект</th><th scope="col">Разбор</th></tr></thead>
         <tbody>@foreach (var item in Model.Events)
         {
             <tr><th scope="row" class="date-cell">
                 @if (Model.EventId is null) { <a asp-page="/History" asp-route-id="@item.Id"><time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("dd.MM HH:mm:ss")</time></a> }
                 else { <time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("u")</time> }
-            </th><td>@item.KindLabel</td><td class="identifier">@(item.Role ?? "—")</td><td>@(item.Client?.ToString() ?? "—")</td><td class="identifier">@(item.ApplicationName ?? "—")</td><td class="identifier">@(item.SessionId ?? "—")</td><td>@(item.Command ?? "—")</td><td>@(item.ObjectName ?? "—")</td><td>@(item.Classification == "unclassified" ? "Не классифицировано полностью" : item.Classification == "classified" ? "Поддерживаемая форма" : "—")</td></tr>
+            </th><td>@item.KindLabel</td><td class="identifier">@(item.Role ?? "—")</td><td>@(item.Client?.ToString() ?? "—")</td><td class="identifier">@(item.ApplicationName ?? "—")</td><td class="identifier">@(item.SessionId ?? "—")</td>@if (Model.DdlFilter is not null) { <td>@item.PgAuditClass</td> }<td>@(item.Command ?? "—")</td><td>@(item.ObjectName ?? "—")</td><td>@(item.Classification == "unclassified" ? "Не классифицировано полностью" : item.Classification == "classified" ? "Поддерживаемая форма" : "—")</td></tr>
         }</tbody></table></div>
     }
-    @if (Model.EventId is not null && Model.Events.Count > 0)
+    @if (Model.EventId is not null && Model.Events.SingleOrDefault() is { } detail)
     {
+        @if (Model.RawLogExploreLink is { } explore)
+        {
+            <p><a href="@explore" target="_blank" rel="noopener noreferrer">Искать в Grafana<span class="sr-only"> (новая вкладка)</span></a> · Сырые журналы этого источника за ±30 секунд (все БД). Точная строка могла не сохраниться.</p>
+        }
+        @if (detail.SessionKey is { } sessionKey) { <p><a asp-page="/History" asp-route-session="@sessionKey">История сеанса</a></p> }
         <section class="section-block" aria-labelledby="role-context">
             <h2 id="role-context">Роль и права в текущем каталоге</h2>
             <p class="section-intro">По имени роли подключения. Права на момент события неизвестны.</p>
@@ -69,9 +105,17 @@ else if (Model.Database is { } database)
     {
         var kindKey = Model.Kind is { } kind ? (int?)kind : null;
         <nav class="pager" aria-label="Страницы истории">
-            @if (Model.PageNumber > 1) { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber - 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" asp-route-routine="@(Model.IncludeRoutine ? "true" : null)" rel="prev">Назад</a> }
+            @if (Model.PageNumber > 1)
+            {
+                @if (Model.DdlFilter is { } previousFilter) { <a class="button secondary" asp-page="/History" asp-all-route-data="previousFilter.Routes(Model.PageNumber - 1)" rel="prev">Назад</a> }
+                else { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber - 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" asp-route-routine="@(Model.IncludeRoutine ? "true" : null)" rel="prev">Назад</a> }
+            }
             <span>Страница @Model.PageNumber</span>
-            @if (Model.HasNext) { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber + 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" asp-route-routine="@(Model.IncludeRoutine ? "true" : null)" rel="next">Далее</a> }
+            @if (Model.HasNext)
+            {
+                @if (Model.DdlFilter is { } nextFilter) { <a class="button secondary" asp-page="/History" asp-all-route-data="nextFilter.Routes(Model.PageNumber + 1)" rel="next">Далее</a> }
+                else { <a class="button secondary" asp-page="/History" asp-route-p="@(Model.PageNumber + 1)" asp-route-session="@Model.SessionKey" asp-route-kind="@kindKey" asp-route-routine="@(Model.IncludeRoutine ? "true" : null)" rel="next">Далее</a> }
+            }
         </nav>
     }
 }

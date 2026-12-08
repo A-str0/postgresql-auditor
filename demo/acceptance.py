@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the complete acceptance suite against an already started, disposable demo."""
 from base64 import b64encode
+from datetime import datetime, timezone
 import hashlib
 import html
 import http.cookiejar
@@ -13,7 +14,7 @@ import subprocess
 import tempfile
 import time
 from urllib.error import URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 
 COMPOSE = ["docker", "compose", "-f", "compose.demo.yml"]
@@ -76,9 +77,9 @@ def blocked_loki_read():
     return None
 
 
-def overview_cursor(overview):
-    match = re.search(r'Позиция чтения Loki: <time datetime="([^"]+)"', overview)
-    assert match, "Overview did not expose the last successful Loki cursor"
+def history_cursor(page):
+    match = re.search(r'Позиция чтения Loki: <time datetime="([^"]+)"', html.unescape(page))
+    assert match, "History analytics did not expose the last successful Loki cursor"
     return match[1]
 
 
@@ -104,8 +105,9 @@ def object_row(page, identifier):
     return next((row for row in re.findall(r"<tr>.*?</tr>", page, re.S) if identifier in row), "")
 
 
-def href(page, rel=None):
-    tag = next((tag for tag in re.findall(r"<a\s[^>]+>", page) if rel is None or f'rel="{rel}"' in tag), "")
+def href(page, rel=None, label=None):
+    tag = next((tag for tag in re.findall(r"<a\s[^>]+>[^<]*", page)
+                if (rel is None or f'rel="{rel}"' in tag) and (label is None or f">{label}" in html.unescape(tag))), "")
     return html.unescape(match[1]) if (match := re.search(r'href="([^"]+)"', tag)) else None
 
 
@@ -122,6 +124,8 @@ def verify_dashboard():
     dashboard = grafana("/api/dashboards/uid/postgres-audit-demo")
     assert dashboard["meta"]["provisioned"]
     panels = {panel["id"]: panel for panel in dashboard["dashboard"]["panels"]}
+    assert set(panels) == {1, 2, 3, 10, 11, 12, 13}, "Expected only the metric and raw-log panels"
+    assert {target["datasource"]["uid"] for panel in panels.values() for target in panel["targets"]} == {"demo-loki"}
     started_ms = str(int(RUN) // 1_000_000 - 3000)
 
     def query_panel(query):
@@ -174,6 +178,36 @@ def verify_dashboard():
     print("PASS Grafana: 4 live count_over_time matrices with window = step, no-data behavior, and 3 raw drilldowns", flush=True)
 
 
+def verify_raw_explore(detail):
+    link = href(detail, label="Искать в Grafana")
+    assert link, "No raw-log drill-down for the matching fixture"
+    destination = urlsplit(link)
+    assert destination._replace(query="").geturl() == GRAFANA + "/explore"
+    params = parse_qs(destination.query)
+    assert set(params) == {"schemaVersion", "orgId", "panes"}
+    assert params["schemaVersion"] == ["1"] and params["orgId"] == ["1"]
+    pane, = json.loads(params["panes"][0]).values()
+    uid = pane["datasource"]
+    query, = pane["queries"]
+    datasource = grafana("/api/datasources/uid/" + uid)
+    assert uid == "demo-loki" and datasource["type"] == "loki" and datasource["url"] == "http://loki:3100"
+    assert query["datasource"] == {"type": "loki", "uid": uid}
+    assert query["queryType"] == "range" and query["expr"] == '{job="postgres-audit",source="demo"}'
+    from_ms, to_ms = (int(pane["range"][key]) for key in ("from", "to"))
+    event_at = datetime.fromisoformat(re.search(r'<time datetime="([^"]+)"', html.unescape(detail))[1])
+    at_ms = (event_at - datetime(1970, 1, 1, tzinfo=timezone.utc)) // datetime.resolution // 1000
+    assert (from_ms, to_ms) == (at_ms - 30_000, at_ms + 30_000)
+
+    def raw_fixture():
+        result = grafana("/api/ds/query", dict(pane["range"], queries=[dict(query, maxLines=1000, intervalMs=1000)]))
+        return any("AUDIT: " in value and f"UPDATE {SCHEMA}.evidence SET note='synthetic' /* WHERE id=1 */" in value
+                   for frame in result["results"][query["refId"]]["frames"]
+                   for column in frame["data"]["values"] for value in column if isinstance(value, str))
+
+    wait_for("Grafana Explore query with the pinned range returns the known raw UPDATE", raw_fixture)
+    print("PASS Auditor detail uses the provisioned Explore source and finds the known raw UPDATE within ±30 s", flush=True)
+
+
 def verify_pagination():
     psql(f"CREATE TABLE {SCHEMA}.paged (id integer); INSERT INTO {SCHEMA}.paged VALUES (1)")
     psql(";".join(f"UPDATE {SCHEMA}.paged SET id={row}" for row in range(60)))
@@ -190,15 +224,27 @@ def verify_pagination():
                 and re.findall(r'/History\?id=([0-9A-F]{64})', web(prev_page)) == first_ids
                 and (first + second).count(SCHEMA + ".paged") >= 60)
 
-    def grouped_evidence():
-        groups = web("/Warnings?rule=wide-update")
-        group = next((item for item in re.findall(r"<li>.*?</li>", groups, re.S) if SCHEMA + ".paged" in item), "")
-        evidence = href(group)
-        return evidence and evidence.startswith("/Warnings?") and "evidence=true" in evidence and two_pages(evidence)
+    def filtered_warnings():
+        first = web("/Warnings?" + urlencode(dict(q=SCHEMA + ".paged", rule="wide-update", period="1h")))
+        next_page = href(first, rel="next")
+        if not next_page:
+            return False
+        second = web(next_page)
+        second_event = href(second, label="Открыть событие")
+        if not second_event:
+            return False
+        detail = web(second_event)
+        back = href(detail, label="К результатам поиска")
+        first_ids, second_ids = (re.findall(r'href="/History\?(?:[^"]*?&amp;)?id=([0-9A-F]{64})', page)
+                                 for page in (first, second))
+        return (len(first_ids) == 50 and len(second_ids) == 10 and not set(first_ids) & set(second_ids)
+                and "Причина предупреждения" in detail and SCHEMA + ".paged" in detail
+                and back and parse_qs(urlsplit(back).query) == parse_qs(urlsplit(next_page).query)
+                and second_event == href(web(back), label="Открыть событие"))
 
     wait_for("History exposes two distinct pages", lambda: two_pages("/History"))
-    wait_for("grouped Warnings expose two distinct pages of original evidence", grouped_evidence)
-    print("PASS History and grouped warning evidence expose second pages and working back links", flush=True)
+    wait_for("filtered warnings preserve second-page return state", filtered_warnings)
+    print("PASS History and flat warning search expose distinct pages and working back links", flush=True)
 
 
 def sqlite_evidence(directory):
@@ -241,7 +287,7 @@ def main():
         event = html.unescape(web(event_link))
         assert 'id="role-context">Роль и права в текущем каталоге' in event and "<strong>demo_limited</strong>" in event
         assert re.search(r'/Privileges\?role=\d+#object-acl', event), "Missing current catalog link"
-        for route in ("/", "/Sessions", "/Privileges", "/History", "/Warnings", "/Settings"):
+        for route in ("/", "/Sessions", "/Privileges", "/History", "/Warnings", "/WarningTrend", "/DdlRanking", "/Settings"):
             web(route)
         assert pid == psql(f"SELECT pid FROM pg_stat_activity WHERE pid={int(pid)}"), "Observer terminated fixture session"
         assert fixture_dump() == before, "Observer altered schema, data, roles, ACL or settings"
@@ -270,14 +316,17 @@ def main():
     wait_for("connection, disconnect and invalid login history", limited_session_history)
     wait_for("disconnection belongs to the previously active session", lambda: "Завершение сеанса" in html.unescape(web(session_link)))
     wait_for("configured address warning",
-             lambda: "<code>unknown-address</code>" in web("/Warnings?rule=unknown-address&view=all"))
+             lambda: "<code>unknown-address</code>" in web("/Warnings?rule=unknown-address"))
     print("PASS invalid/empty/superuser form rejected; limited/full profile and connection history; address rule", flush=True)
 
     privileges = html.unescape(web("/Privileges"))
+    summary = privileges.split('aria-labelledby="sensitive">', 1)[1].split("</section>", 1)[0]
+    assert "SUPERUSER в кластере:</strong> demo_admin" in summary and "fixture.sample" in summary
+    privileges = html.unescape(web("/Privileges?schema=fixture&table=sample"))
     sensitive = privileges.split('aria-labelledby="sensitive">', 1)[1].split("</section>", 1)[0]
     assert "SUPERUSER в кластере:</strong> demo_admin" in sensitive and "fixture.sample" in sensitive
-    assert "<strong>SELECT</strong>: напрямую" in object_row(sensitive, ">demo_direct</th>")
-    nested_access = object_row(sensitive, ">demo_nested</th>")
+    assert "<strong>SELECT</strong>: напрямую" in object_row(sensitive, ">demo_direct</a>")
+    nested_access = object_row(sensitive, ">demo_nested</a>")
     assert "<strong>SELECT</strong>: наследование через demo_parent" in nested_access
     assert "<strong>REFERENCES</strong>: PUBLIC" in nested_access
     print("PASS application label, current role link and operator-selected sensitive table ACL provenance", flush=True)
@@ -301,35 +350,52 @@ def main():
     psql(f"UPDATE {SCHEMA}.evidence SET note='{SQL_ONLY} DROP TABLE WHERE' WHERE id=1 /* TRUNCATE */")
     psql(f"UPDATE {SCHEMA}.evidence SET note='synthetic' /* WHERE id=1 */")
     psql(f"DROP TABLE {SCHEMA}.discard")
-    wait_for("explained warnings", lambda: all(s in web("/Warnings") for s in (SCHEMA + ".evidence", "wide-update", "drop-or-truncate")))
-    overview = html.unescape(web("/?range=6h"))
-    assert '<time ' in overview and "Интервал 30 мин" in overview and 'from=now-6h&to=now' in overview
-    counts = [int(value) for value in re.findall(r'data-count="(\d+)"', overview)]
-    assert len(counts) == 6 and min(counts) > 0, counts
-    assert re.search(r'Подозрительные SQL-события</span><strong data-count="[1-9]\d*"', overview)
-    assert SCHEMA + ".evidence" in overview and re.search(r'/History\?id=[0-9A-F]{64}', overview)
-    ranking = overview.split('aria-labelledby="top-roles"', 1)[1].split("</table>", 1)[0]
-    admin_counts = re.search(r'>demo_admin</th><td>(\d+)</td><td>(\d+)</td><td>(\d+)</td>', ranking)
-    assert admin_counts and int(admin_counts[1]) >= 4 and int(admin_counts[2]) >= 3
-    assert int(admin_counts[3]) == int(admin_counts[1]) + int(admin_counts[2])
-    print("PASS selected-period DDL/WRITE ranking counts retained pgAudit records", flush=True)
-    assert "Интервал 2 часа" in html.unescape(web("/?range=24h"))
-    assert "Интервал 5 мин" in html.unescape(web("/?range=unknown"))
+    warning_search = "/Warnings?" + urlencode(dict(q=SCHEMA + ".evidence", rule="wide-update", period="1h"))
+    warning_route = wait_for("known wide-update warning", lambda: href(web(warning_search), label="Открыть событие"))
+    wait_for("DROP warning", lambda: "drop-or-truncate" in web("/Warnings?" + urlencode(dict(q=SCHEMA + ".discard"))))
+    warning_detail = web(warning_route)
+    assert all(text in warning_detail for text in ("Причина предупреждения", "Запись аудита", SCHEMA + ".evidence", "wide-update"))
+    assert SQL_ONLY not in warning_detail
+    verify_raw_explore(warning_detail)
+
+    overview = web("/")
+    nav = overview.split('<nav class="site-nav"', 1)[1].split("</nav>", 1)[0]
+    assert re.findall(r'<a\s[^>]*?href="([^"]+)"', nav) == ["/", "/Warnings", "/Sessions", "/Privileges"]
+    assert href(overview, label="Открыть Grafana") == GRAFANA + "/d/postgres-audit-demo?from=now-1h&to=now"
+    assert "<svg" not in overview and SCHEMA not in overview
+    trend = web("/WarningTrend?range=6h")
+    assert re.search(r'Подозрительные SQL-события</span><strong data-count="[1-9]\d*"', trend)
+    assert 'href="/WarningTrend?range=6h" aria-current="true"' in trend or 'aria-current="true" href="/WarningTrend?range=6h"' in trend
+    ranking = web("/DdlRanking?range=6h")
+    admin = object_row(ranking, '>demo_admin</th>')
+    admin_counts = [int(count) for count in re.findall(r'>(\d+)</a>', admin)]
+    assert len(admin_counts) == 3 and admin_counts[0] >= 4 and admin_counts[1] >= 3
+    assert admin_counts[2] == sum(admin_counts[:2])
+    ddl_route = href(admin)
+    filters = parse_qs(urlsplit(ddl_route).query)
+    assert filters["role"] == ["demo_admin"] and filters["class"] == ["DDL"]
+    assert int(filters["endNs"][0]) - int(filters["startNs"][0]) == 6 * 3600 * 10**9
+    ddl_history = web(ddl_route)
+    ddl_rows = re.findall(r"<tr>.*?</tr>", ddl_history, re.S)[1:]
+    assert len(ddl_rows) == admin_counts[0] and all(
+        "<td>DDL</td>" in row and '<td class="identifier">demo_admin</td>' in row for row in ddl_rows)
+    print("PASS overview and source states, separate SQL trend and DDL ranking linked to matching history", flush=True)
     filtered = re.findall(r"<tr>.*?</tr>", html.unescape(web("/History?kind=3")), re.S)[1:]
     assert filtered and all("Ошибка входа" in row for row in filtered)
     activate(database="demo_other")
     wait_for("second database", lambda: health("available", "available", True) and "<strong>demo_other</strong>" in web("/History"))
     assert SCHEMA not in web("/History") and SCHEMA not in web("/Warnings") and SCHEMA not in web("/Privileges")
-    assert SCHEMA not in web("/?range=6h") and 'aria-labelledby="top-roles"' not in web("/?range=6h")
     assert "fixture.sample" not in web("/Privileges")
-    assert "История недоступна" not in html.unescape(web("/?range=6h"))
     assert "Сохранённых записей для этого выбора нет" in html.unescape(web(session_link))
+    out_of_scope = web(warning_route)
+    assert "Предупреждение недоступно" in out_of_scope and "Искать в Grafana" not in out_of_scope
+    assert href(web("/"), label="Открыть Grafana")
     activate()
     wait_for("restored database", lambda: health("available", "available", True) and SCHEMA in web("/Warnings"))
     print("PASS second database cannot see first database's snapshot, history or warnings", flush=True)
 
-    overview_route = "/?range=6h"
-    cursor_before_stop = overview_cursor(html.unescape(web(overview_route)))
+    trend_route = "/WarningTrend?range=6h"
+    cursor_before_stop = history_cursor(web(trend_route))
     history_marker = SCHEMA + ".evidence"
     history_route = href(object_row(web("/History"), history_marker))
     assert history_route and history_route.startswith("/History?id="), "No known history event before stopping Loki"
@@ -338,29 +404,31 @@ def main():
         blocked = wait_for("Loki unavailable or read timed out while PostgreSQL is available", blocked_loki_read)
         outage_history = html.unescape(web(history_route))
         assert "Показаны только уже сохранённые" in outage_history and object_row(outage_history, history_marker)
-        outage_overview = html.unescape(web(overview_route))
-        assert "Чтение Loki отстаёт или неполно. Показаны только уже сохранённые данные." in outage_overview
-        assert re.search(r'<h3>Loki</h3><span class="badge (?:danger|pending)">(?:Недоступен|Чтение неполное)</span>', outage_overview)
-        assert "Заблокирован интервал Loki" in outage_overview and 'data-count=' in outage_overview
-        cursor_blocked = overview_cursor(outage_overview)
+        assert re.search(r'<h3>Loki</h3><span class="badge (?:danger|pending)">(?:Недоступен|Чтение неполное)</span>', html.unescape(web("/")))
+        outage_trend = html.unescape(web(trend_route))
+        assert "Показаны только уже сохранённые данные" in outage_trend
+        assert "Заблокирован интервал Loki" in outage_trend and 'data-count=' in outage_trend
+        outage_warnings = web(warning_search)
+        assert "Показаны только уже сохранённые предупреждения" in outage_warnings and SCHEMA + ".evidence" in outage_warnings
+        cursor_blocked = history_cursor(outage_trend)
         # A final successful poll can commit between the pre-stop request and the actual stop.
         assert cursor_blocked >= cursor_before_stop
         psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
         assert SCHEMA + ".backlog" not in web("/History")
-        assert overview_cursor(html.unescape(web(overview_route))) == cursor_blocked
+        assert history_cursor(web(trend_route)) == cursor_blocked
         still_blocked = blocked_loki_read()
         assert still_blocked and still_blocked["lastSuccess"] == blocked["lastSuccess"]
     finally:
         compose("start", "loki")
     wait_for("recovery, cursor advance and backlog", lambda: health("available", "available", True)
              and SCHEMA + ".backlog" in web("/History")
-             and overview_cursor(html.unescape(web(overview_route))) > cursor_blocked)
+             and history_cursor(web(trend_route)) > cursor_blocked)
     print("PASS independent Loki outage and catch-up of a fixture created during outage", flush=True)
 
     compose("stop", "postgres")
     wait_for("stale PostgreSQL with Loki available", lambda: health("unavailable", "available", True))
     assert "Снимок устарел" in html.unescape(web("/Privileges"))
-    assert "Последний снимок устарел" in html.unescape(web("/"))
+    assert '<h3>PostgreSQL</h3><span class="badge danger">Недоступен</span>' in html.unescape(web("/"))
     compose("start", "postgres")
     wait_for("PostgreSQL recovered", lambda: health("available", "available", True))
     print("PASS PostgreSQL outage keeps prior snapshot visibly stale while Loki remains available", flush=True)
@@ -385,6 +453,15 @@ def main():
     print("PASS scoped UPDATE does not warn, wide UPDATE and DROP do; SQLite/log privacy and replay idempotence", flush=True)
     verify_dashboard()
     verify_pagination()
+
+    # Last check: the intentionally unsupported demo record leaves a persistent coverage gap.
+    psql(f"DO $$ BEGIN RAISE LOG 'AUDIT: {SCHEMA} synthetic unsupported layout'; END $$")
+    wait_for("Loki reports incomplete normalization", lambda: health("available", "incomplete", True)
+             and "Сохранена неполная история" in html.unescape(web("/")))
+    for route in (warning_search, warning_route, trend_route, "/DdlRanking?range=6h"):
+        assert "Сохранена неполная история" in html.unescape(web(route))
+    assert SCHEMA + ".evidence" in web(warning_route) and "data-count=" in web(trend_route)
+    print("PASS incomplete Loki history is visible without hiding retained details or SQL activity", flush=True)
     print(f"Full acceptance passed ({SCHEMA}); disposable objects kept for UI inspection.", flush=True)
 
 

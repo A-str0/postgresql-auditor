@@ -7,12 +7,19 @@ public sealed class PrivilegesModel(ProfileState state, AuditorOptions options) 
     public ProfileView View { get; private set; } = null!;
     public RoleSnapshot? Selected { get; private set; }
     public IReadOnlyList<SensitiveTable> SensitiveTables { get; private set; } = [];
-    public void OnGet(long? role)
+    public SensitiveTable? SelectedTable { get; private set; }
+    public bool RoleRequested { get; private set; }
+    public bool TableRequested { get; private set; }
+
+    public void OnGet(long? role, string? schema, string? table)
     {
         View = state.Current;
         SensitiveTables = options.SensitiveTables.Where(item => item.Database == View.Lease?.Profile.Database).ToArray();
         var roles = View.Snapshot?.Privileges?.Roles;
-        Selected = roles?.FirstOrDefault(r => r.Oid == role) ?? roles?.FirstOrDefault(r => r.Name == View.Lease?.Profile.User);
+        RoleRequested = Request.Query.ContainsKey("role");
+        Selected = role is { } oid ? roles?.FirstOrDefault(r => r.Oid == oid) : null;
+        TableRequested = Request.Query.ContainsKey("schema") || Request.Query.ContainsKey("table");
+        SelectedTable = SensitiveTables.FirstOrDefault(key => key.Schema == schema && key.Table == table);
     }
 
     public static string KindLabel(AuditedObjectKind kind) => kind switch

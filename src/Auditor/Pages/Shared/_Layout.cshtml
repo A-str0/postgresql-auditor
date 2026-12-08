@@ -1,6 +1,19 @@
 @{
     var current = ViewContext.RouteData.Values["page"] as string;
-    (string Path, string Label)[] links = [("/Index", "Обзор"), ("/Sessions", "Сессии"), ("/Privileges", "Права"), ("/History", "История"), ("/Warnings", "Предупреждения"), ("/Settings", "Настройки")];
+    var section = current switch
+    {
+        "/WarningTrend" => "/Warnings",
+        "/History" when ViewData["WarningContext"] is true => "/Warnings",
+        "/History" or "/DdlRanking" => "/Sessions",
+        _ => current
+    };
+    (string Path, string Label)[] links = [("/Index", "Обзор"), ("/Warnings", "Предупреждения"), ("/Sessions", "Активность"), ("/Privileges", "Доступы")];
+    (string Path, string Label)[] sectionLinks = section switch
+    {
+        "/Warnings" => [("/Warnings", "Список предупреждений"), ("/WarningTrend", "Динамика SQL")],
+        "/Sessions" => [("/Sessions", "Сеансы"), ("/History", "История"), ("/DdlRanking", "Топ DDL/DML")],
+        _ => []
+    };
 }
 <!doctype html>
 <html lang="ru">
@@ -19,13 +32,26 @@
             <ul class="site-menu">
             @foreach (var (path, label) in links)
             {
-                <li><a asp-page="@path" aria-current="@(current == path ? "page" : null)">@label</a></li>
+                <li><a asp-page="@path" aria-current="@(current == path ? "page" : section == path ? "location" : null)">@label</a></li>
             }
             </ul>
         </nav>
     </div>
 </header>
-<main id="main-content" tabindex="-1" class="page-shell">@RenderBody()</main>
+<main id="main-content" tabindex="-1" class="page-shell">
+    @if (sectionLinks.Length > 0)
+    {
+        <nav class="section-nav" aria-label="@(section == "/Warnings" ? "Представления предупреждений" : "Представления активности")">
+            <ul class="site-menu">
+                @foreach (var (path, label) in sectionLinks)
+                {
+                    <li><a asp-page="@path" aria-current="@(current == path ? "page" : null)">@label</a></li>
+                }
+            </ul>
+        </nav>
+    }
+    @RenderBody()
+</main>
 <footer class="site-footer"><div>Только наблюдение · время в UTC</div></footer>
 </body>
 </html>

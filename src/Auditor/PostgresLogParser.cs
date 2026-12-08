@@ -43,7 +43,6 @@ public static class PostgresLogParser
                 session == PostgresSessionId.Format(pid, startedAt) ? session : null;
             IPAddress.TryParse(Get("remote_host"), out var client);
             var role = Get("user") is { Length: > 0 and <= 63 } user && !user.Any(char.IsControl) ? user : null;
-            // A client-controlled label, not identity or evidence of privileges. Keep only compact identifiers.
             var applicationLabel = Get("application_name");
             if (applicationLabel is null && role is not null)
             {
@@ -51,8 +50,7 @@ public static class PostgresLogParser
                 var authorization = $"connection authorized: user={role} database={database} application_name=";
                 if (message.StartsWith(authorization, StringComparison.Ordinal)) applicationLabel = message[authorization.Length..];
             }
-            var application = applicationLabel is { Length: > 0 and <= 63 } label &&
-                label.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-') ? label : null;
+            var application = PostgresApplicationName.CompactLabelOrNull(applicationLabel);
             AuditEventContext Event(AuditEventKind kind, string? command = null, string? name = null, string? sql = null) =>
                 new(identity, timestamp, kind, role, database, client, session, command, name, sql)
                 {

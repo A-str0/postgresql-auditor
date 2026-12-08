@@ -14,9 +14,11 @@ internal sealed class LokiIncompleteResponseException() : Exception("Loki return
 
 public sealed class LokiClient(HttpClient http, string source) : ILogSource
 {
+    internal static string StreamSelector(string source) => "{job=\"postgres-audit\",source=" + JsonSerializer.Serialize(source) + "}";
+
     public async Task<IReadOnlyList<LogEntry>> QueryAsync(long startNs, long endNs, int limit, CancellationToken ct)
     {
-        var selector = "{job=\"postgres-audit\",source=" + JsonSerializer.Serialize(source) + "}";
+        var selector = StreamSelector(source);
         var path = FormattableString.Invariant($"loki/api/v1/query_range?query={Uri.EscapeDataString(selector)}&start={startNs}&end={endNs}&limit={limit}&direction=forward");
         using var response = await http.GetAsync(path, ct);
         response.EnsureSuccessStatusCode();

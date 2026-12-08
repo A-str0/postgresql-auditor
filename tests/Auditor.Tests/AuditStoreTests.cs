@@ -30,37 +30,22 @@ public sealed class AuditStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task WarningGroupsKeepDistinctWarningVisibleAndPageOriginalEvents()
+    public async Task ReadWarningRequiresTheExactEventRuleAndTarget()
     {
-        var clock = new TestClock();
-        var store = new AuditStore(path, clock: clock);
-        var time = TimestampNs(clock.Now);
-        var repeat = new RuleWarning("unknown-address", "Address warning");
-        NormalizedAuditRecord Observer(int id, long timestamp) => Record(id, timestamp) with { Warnings = [repeat] };
-        await store.SaveBatchAsync("target", time, [
-            .. Enumerable.Range(1, 50).Select(i => Observer(i, time - 100 + i)),
-            Observer(51, time) with { Event = Record(51, time).Event with { Role = "other", Client = System.Net.IPAddress.Loopback } },
-            Record(52, time - 100) with { Warnings = [new("wide-update", "Distinct warning")] },
-            Observer(53, time) with { Event = Record(53, time).Event with { Database = "other" } },
-        ], None);
-        await store.SaveBatchAsync("other", time, [Observer(54, time)], None);
+        var store = new AuditStore(path);
+        var time = TimestampNs(DateTimeOffset.UtcNow);
+        await store.SaveBatchAsync("target", time, [Record(1, time), Record(2, time, database: "other")], None);
+        await store.SaveBatchAsync("other", time, [Record(3, time)], None);
 
-        var groups = await store.ReadWarningGroupsAsync("target", "demo", new(), None);
-        Assert.False(groups.HasNext);
-        Assert.Equal(new[] { (Id(51), 1), (Id(50), 50), (Id(52), 1) }, groups.Items.Select(g => (g.Latest.Event.Id, g.Count)));
-        Assert.Equal(time - 99, groups.Items[1].FirstTimestampNs);
-        Assert.Equal(time - 50, groups.Items[1].Latest.Event.TimestampNs);
-
-        var groupFilter = new AuditWarningFilter(Rule: repeat.Rule, Role: "observer", ExactGroup: true);
-        var evidence = await store.ReadWarningsAsync("target", "demo", None, filter: groupFilter);
-        Assert.False(evidence.HasNext);
-        Assert.Equal(Enumerable.Range(1, 50).Reverse().Select(Id), evidence.Items.Select(w => w.Event.Id));
-        var filtered = await store.ReadWarningGroupsAsync("target", "demo", groupFilter with { SinceNs = time - 85, ExactGroup = false }, None);
-        Assert.Equal(36, Assert.Single(filtered.Items).Count);
+        Assert.Equal("reason A", (await store.ReadWarningAsync("target", "demo", Id(1), "a", None))?.Reason);
+        Assert.Equal("reason B", (await store.ReadWarningAsync("target", "demo", Id(1), "b", None))?.Reason);
+        Assert.Null(await store.ReadWarningAsync("target", "demo", Id(1), "missing", None));
+        Assert.Null(await store.ReadWarningAsync("target", "demo", Id(2), "a", None));
+        Assert.Null(await store.ReadWarningAsync("target", "demo", Id(3), "a", None));
     }
 
     [Fact]
-    public async Task WarningSearchAndFocusFilterBeforeGroupCountsAndEvidencePaging()
+    public async Task FlatWarningSearchAppliesLiteralQueryRuleAndHalfOpenPeriodBeforePaging()
     {
         var clock = new TestClock();
         var time = TimestampNs(clock.Now);
@@ -70,32 +55,30 @@ public sealed class AuditStoreTests : IDisposable
         {
             var record = Record(id, at, kind: kind, database: db);
             return new(record.Event with { ObjectName = name, Role = null, Client = System.Net.IPAddress.Parse("192.0.2.3") },
-                [new("unknown-address", "Незнакомый адрес")]);
+                [new(AuditRules.UnknownAddress, "Незнакомый адрес")]);
         }
         await store.SaveBatchAsync("target", time, [
             .. Enumerable.Range(1, 51).Select(i => Address(i, time - i)),
             Address(60, time - 52, AuditEventKind.Connection),
             Address(61, time - 1, name: "Отчёт12"),
             Address(62, time), Address(63, time - 53), Address(64, time - 1, db: "other"),
-            Record(65, time - 1) with { Warnings = [new("wide-update", "Отчёт%_")] },
+            Record(65, time - 1) with { Warnings = [new(AuditRules.WideUpdate, "Отчёт%_")] },
         ], None);
         await store.SaveBatchAsync("other", time, [Address(66, time - 1)], None);
 
-        var filter = new AuditWarningFilter(Rule: "unknown-address", SinceNs: time - 52, UntilNs: time,
-            Query: "отчёт%_", Focus: true);
-        var group = Assert.Single((await store.ReadWarningGroupsAsync("target", "demo", filter, None)).Items);
-        Assert.Equal((51, time - 51, Id(1)), (group.Count, group.FirstTimestampNs, group.Latest.Event.Id));
-        Assert.Equal(52, Assert.Single((await store.ReadWarningGroupsAsync("target", "demo", filter with { Focus = false }, None)).Items).Count);
-        var groupFilter = filter with { Client = group.Latest.Event.Client, ExactGroup = true };
-        var first = await store.ReadWarningsAsync("target", "demo", None, filter: groupFilter);
+        var filter = new AuditWarningFilter(Rule: AuditRules.UnknownAddress, SinceNs: time - 52, UntilNs: time,
+            Query: "отчёт%_");
+        var first = await store.ReadWarningsAsync("target", "demo", None, filter: filter);
         Assert.True(first.HasNext);
-        Assert.All(first.Items, warning => Assert.Equal(AuditEventKind.LoginFailure, warning.Event.Kind));
-        var second = await store.ReadWarningsAsync("target", "demo", None, page: 2, filter: groupFilter);
+        Assert.Equal(Enumerable.Range(1, 50).Select(Id), first.Items.Select(warning => warning.Event.Id));
+        var second = await store.ReadWarningsAsync("target", "demo", None, page: 2, filter: filter);
         Assert.False(second.HasNext);
-        Assert.Equal(Id(51), Assert.Single(second.Items).Event.Id);
-        Assert.Empty((await store.ReadWarningsAsync("target", "demo", None, filter: groupFilter with { Client = null })).Items);
-        Assert.Single((await store.ReadWarningGroupsAsync("target", "demo", filter with { Query = "192.0.2.3" }, None)).Items);
-        Assert.Single((await store.ReadWarningGroupsAsync("target", "demo", filter with { Query = "KNOWN-ADDR" }, None)).Items);
+        Assert.Equal(new[] { Id(51), Id(60) }, second.Items.Select(warning => warning.Event.Id));
+        foreach (var query in new[] { "192.0.2.3", "KNOWN-ADDR", "незнакомый", "доверенных IP" })
+        {
+            var match = await store.ReadWarningsAsync("target", "demo", None, filter: filter with { Query = query });
+            Assert.Equal(new[] { Id(61) }.Concat(Enumerable.Range(1, 49).Select(Id)), match.Items.Select(warning => warning.Event.Id));
+        }
     }
 
     [Fact]
