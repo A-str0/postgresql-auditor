@@ -37,13 +37,6 @@ assert len(messages) == 2 and all(m.startswith("AUDIT: ") for m in messages), me
 wait_for 'marker in PostgreSQL → Alloy → Loki' loki_event
 "${compose[@]}" exec -T postgres sh -c 'grep -hF "$1" /var/log/postgresql/audit/*.json' sh "$marker" |
   python3 -c 'import json,sys; messages = [json.loads(line)["message"] for line in sys.stdin]; assert any(m.startswith("statement:") for m in messages), messages'
-auditor_event() {
-  get "$auditor/History" 2>/dev/null | python3 -c '
-import re, sys
-rows = [row for row in re.findall(r"<tr>.*?</tr>", sys.stdin.read(), re.S) if sys.argv[1] in row]
-assert len(rows) == 2 and all(any(f"<td>{command}</td>" in row for row in rows) for command in ("CREATE TABLE", "INSERT")), rows
-' "$marker" 2>/dev/null
-}
-wait_for 'same marker in normalized Auditor history' auditor_event
+python3 demo/smoke-checks.py pipeline --marker "$marker"
 printf 'PASS native statement echo at PostgreSQL only; 2 pgAudit records in Loki and Auditor (%s)\n' "$marker"
 if [[ ${1:-} == --full ]]; then python3 demo/acceptance.py; fi

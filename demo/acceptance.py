@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, urlopen
+from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler
 
 COMPOSE = ["docker", "compose", "-f", "compose.demo.yml"]
 if os.getenv("DEMO_ISOLATED") == "1":
@@ -57,7 +57,7 @@ def wait_for(label, condition):
 
 
 def panel_login():
-    anonymous = urlopen(WEB + "/", timeout=8).read().decode()
+    anonymous = web("/")
     assert "Вход" in html.unescape(anonymous), "panel is not protected by a login page"
     form = web("/Login")
     token = html.unescape(re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', form).group(1))
@@ -88,12 +88,6 @@ def blocked_loki_read():
                          loki["detail"] or "")):
         return loki
     return None
-
-
-def history_cursor(page):
-    match = re.search(r"Позиция чтения Loki: (\d{4}-\d\d-\d\dT[\d:.]+\+00:00)", html.unescape(page))
-    assert match, "History analytics did not expose the last successful Loki cursor"
-    return match[1]
 
 
 def activate(database="demo", role="demo_observer", password="demo-observer", host="postgres"):
@@ -361,8 +355,6 @@ def main():
     assert re.search(r'card-note">снимок \d\d\.\d\d \d\d:\d\d:\d\d</div>', overview_text)
     assert "log_statement=mod" in overview_text
     assert "<h2>События за период</h2>" in overview and "<th>Интервал (UTC)</th>" in overview
-    assert re.search(r'\d\d\.\d\d \d\d:\d\d – \d\d\.\d\d \d\d:\d\d', overview_text), \
-        "exact UTC window bounds missing"
     assert "<h2>Топ DDL/WRITE</h2>" in overview_text
     assert re.search(r'href="/History\?[^"]*class=ddl-dml', overview_text), "DDL ranking link missing"
     assert "Последние предупреждения" in overview_text
@@ -403,7 +395,6 @@ def main():
     print("PASS second database cannot see first database's snapshot, history or warnings", flush=True)
 
     trend_route = "/WarningTrend?range=6h"
-    cursor_before_stop = history_cursor(web(trend_route))
     history_marker = SCHEMA + ".evidence"
     history_route = href(object_row(web("/History"), history_marker))
     assert history_route and history_route.startswith("/History?id="), "No known history event before stopping Loki"
@@ -418,19 +409,14 @@ def main():
         assert "интервал Loki" in outage_trend and "Предупреждений за период:" in outage_trend
         outage_warnings = web(warning_search)
         assert "предупреждения из базы" in outage_warnings and SCHEMA + ".evidence" in outage_warnings
-        cursor_blocked = history_cursor(outage_trend)
-        # A final successful poll can commit between the pre-stop request and the actual stop.
-        assert cursor_blocked >= cursor_before_stop
         psql(f"CREATE TABLE {SCHEMA}.backlog (id integer)")
         assert SCHEMA + ".backlog" not in web("/History")
-        assert history_cursor(web(trend_route)) == cursor_blocked
         still_blocked = blocked_loki_read()
         assert still_blocked and still_blocked["lastSuccess"] == blocked["lastSuccess"]
     finally:
         compose("start", "loki")
-    wait_for("recovery, cursor advance and backlog", lambda: health("available", "available", True)
-             and SCHEMA + ".backlog" in web("/History")
-             and history_cursor(web(trend_route)) > cursor_blocked)
+    wait_for("recovery and backlog", lambda: health("available", "available", True)
+             and SCHEMA + ".backlog" in web("/History"))
     print("PASS independent Loki outage and catch-up of a fixture created during outage", flush=True)
 
     compose("stop", "postgres")

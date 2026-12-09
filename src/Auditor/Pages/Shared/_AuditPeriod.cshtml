@@ -1,16 +1,25 @@
 @model AuditPeriodPage
+@{ var overview = Model as IndexModel; }
 <div class="period-switch">
     <span class="muted">Период:</span>
     @foreach (var period in AuditPeriod.Choices)
     {
-        <a href="?range=@period.Key" class="@(Model.Period.Key == period.Key ? "active" : null)">@period.Label</a>
-    }
-    @if (Model.View.Lease is { } lease)
-    {
-        <span class="muted">база @lease.Profile.Database, @Model.Window.Start.ToString("dd.MM HH:mm") – @Model.Window.End.ToString("dd.MM HH:mm")</span>
+        <a href="?range=@period.Key" class="@(overview?.HasCustomRange != true && Model.Period.Key == period.Key ? "active" : null)">@period.Label</a>
     }
 </div>
-@if (Model.HistoryError is { } error)
+@if (overview is not null)
+{
+    <form method="get" class="period-switch">
+        <label>Начало (UTC) <input name="from" type="datetime-local" value="@overview.FromInput" required></label>
+        <label>Конец (UTC) <input name="to" type="datetime-local" value="@overview.ToInput" required></label>
+        <button type="submit">Применить</button>
+    </form>
+}
+@if (overview?.RangeError is { } rangeError)
+{
+    <p class="message message-error" role="alert">@rangeError</p>
+}
+else if (Model.HistoryError is { } error)
 {
     <p class="message message-error">@error</p>
 }
@@ -27,12 +36,8 @@ else
     @if (Model.HistoryDelayed)
     {
         var source = Model.View.Loki;
-        var status = source.Status == "available" && IndexModel.IsStale(source, Model.Window.End) ? "чтение устарело" : IndexModel.Status(source.Status);
+        var status = source.Status == "available" && IndexModel.IsStale(source, Model.Now) ? "чтение устарело" : IndexModel.Status(source.Status);
         <p class="muted">Loki: @status@(source.Detail is { } detail ? $" ({detail})" : ""), данные из базы</p>
-    }
-    @if (Model.Dashboard.CollectedThrough is { } through)
-    {
-        <p class="muted">Позиция чтения Loki: @through.ToString("O")</p>
     }
     @if (!Model.HasSavedHistory)
     {

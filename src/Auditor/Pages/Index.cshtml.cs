@@ -1,15 +1,50 @@
+using System.Globalization;
+
 namespace Auditor.Pages;
 
 public sealed class IndexModel(ProfileState state, AuditorOptions options, AuditStore store) : AuditPeriodPage(state, options, store)
 {
     public int SessionCount => View.Snapshot?.Sessions.Count ?? 0;
-    public int SuperuserCount => View.Snapshot?.Privileges?.Roles.Count(role => role.Superuser) ?? 0;
-    public int SensitiveTableCount => Options.SensitiveTables.Count(table => table.Database == View.Lease?.Profile.Database);
+    private const string DateTimeFormat = "yyyy-MM-dd'T'HH:mm";
+    public bool HasCustomRange { get; private set; }
+    public string FromInput { get; private set; } = "";
+    public string ToInput { get; private set; } = "";
+    public string? RangeError { get; private set; }
     public int TotalConnections => Dashboard?.Buckets.Sum(bucket => bucket.Connections) ?? 0;
     public int TotalDisconnections => Dashboard?.Buckets.Sum(bucket => bucket.Disconnections) ?? 0;
     public int TotalLoginFailures => Dashboard?.Buckets.Sum(bucket => bucket.LoginFailures) ?? 0;
     public int TotalStatements => Dashboard?.Buckets.Sum(bucket => bucket.Statements) ?? 0;
     public int TotalSuspiciousSqlEvents => Dashboard?.Buckets.Sum(bucket => bucket.SuspiciousSqlEvents) ?? 0;
+
+    protected override bool TryConfigureWindow()
+    {
+        var query = Request.Query;
+        HasCustomRange = query.ContainsKey("from") || query.ContainsKey("to");
+        if (!HasCustomRange)
+        {
+            FromInput = Window.Start.ToString(DateTimeFormat, CultureInfo.InvariantCulture);
+            ToInput = Window.End.ToString(DateTimeFormat, CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        FromInput = query["from"].ToString();
+        ToInput = query["to"].ToString();
+        if (query["from"].Count != 1 || query["to"].Count != 1 ||
+            !TryParseTime(FromInput, out var from) || !TryParseTime(ToInput, out var to))
+            RangeError = "Укажите дату и время начала и конца периода в UTC.";
+        else if (from < DateTimeOffset.UnixEpoch || to > Now || from >= to)
+            RangeError = "Начало должно быть раньше конца. Выберите период между 1 января 1970 года и текущим временем.";
+        else
+        {
+            SetWindow(from, to);
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryParseTime(string value, out DateTimeOffset time) => DateTimeOffset.TryParseExact(
+        value, DateTimeFormat, CultureInfo.InvariantCulture,
+        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out time);
 
     public static bool IsStale(SourceStatus source, DateTimeOffset now) =>
         source.LastSuccess is { } last && now - last > TimeSpan.FromSeconds(30);
