@@ -294,7 +294,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
-        command.CommandText = WarningRows + " " + WarningTarget + FilterWarnings(command, filter)
+        command.CommandText = WarningRows() + " " + WarningTarget + FilterWarnings(command, filter)
             + " ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT $limit OFFSET $offset";
         Add(command, "$scope", scope); Add(command, "$database", database);
         AddPage<AuditWarning>(command, page);
@@ -305,7 +305,7 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     {
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
-        command.CommandText = WarningRows + " " + WarningTarget + " AND e.id = $id AND w.rule = $rule";
+        command.CommandText = WarningRows() + " " + WarningTarget + " AND e.id = $id AND w.rule = $rule";
         Add(command, "$scope", scope); Add(command, "$database", database);
         Add(command, "$id", eventId); Add(command, "$rule", rule);
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -342,10 +342,10 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         return where;
     }
 
-    private const string WarningRows = """
+    private static string WarningRows(string ruleName = "w.rule_name") => $"""
         SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, e.application_name, e.pgaudit_class, e.session_key,
             e.masked_sql, e.sql_mask_status, e.sql_fingerprint, e.normalization_version, e.has_where, e.affected_rows, e.classification_actions, e.sensitive_object,
-            w.rule, w.reason, w.rule_version, w.rule_name, w.severity
+            w.rule, w.reason, w.rule_version, {ruleName}, w.severity
         """;
     private const string WarningTarget = """
         FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
@@ -399,7 +399,8 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
             while (await reader.ReadAsync(ct))
                 buckets[reader.GetInt32(0)] = new(reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6));
 
-        command.CommandText = WarningRows + " " + WarningTarget + FilterWarnings(command, new(Focus: true)) + """
+        command.CommandText = WarningRows("COALESCE((SELECT r.name FROM rules r WHERE r.id = w.rule), w.rule_name)")
+            + " " + WarningTarget + FilterWarnings(command, new(Focus: true)) + """
              AND e.time_ns >= $start AND e.time_ns < $end
              ORDER BY e.time_ns DESC, e.id DESC, w.rule LIMIT 5
             """;
