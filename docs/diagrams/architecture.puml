@@ -1,0 +1,34 @@
+@startuml
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName DejaVu Sans
+skinparam defaultFontSize 13
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam ArrowColor #333333
+title Архитектура системы аудита PostgreSQL
+
+package "Демонстрационный стенд" {
+  database "PostgreSQL 18.3\npgAudit, JSON-журнал" as pg
+  component "Grafana Alloy\n(отгрузка и фильтрация)" as alloy
+  database "Grafana Loki\n(хранилище журналов)" as loki
+}
+
+package "Auditor (ASP.NET Core, Razor Pages)" {
+  component "LokiMonitor /\nHistoryPoller" as poller
+  component "PostgresLogParser\n+ SqlClassifier" as parser
+  component "AuditRules\n(5 правил, настройки)" as rules
+  database "SQLite\n(AuditStore)" as sqlite
+  component "Веб-интерфейс:\nОбзор, Предупреждения,\nИстория, Сеансы, Доступы,\nПравила, Настройки" as ui
+  component "PostgresMonitor /\nPostgresSource" as monitor
+}
+
+pg -down-> alloy: JSON-журнал (файлы)
+alloy -down-> loki: HTTP-отгрузка
+loki -down-> poller: запросы диапазона
+poller -right-> parser: нормализация событий
+parser -right-> rules: оценка правил
+parser -down-> sqlite: события и предупреждения
+sqlite -up-> ui: сохранённые данные
+monitor ..> pg: наблюдение в режиме чтения\n(pg_stat_activity, каталоги)
+ui ..> monitor: снимки сеансов и прав
+@enduml

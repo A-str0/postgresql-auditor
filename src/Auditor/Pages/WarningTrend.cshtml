@@ -1,51 +1,36 @@
 @page
 @model WarningTrendModel
-@{ ViewData["Title"] = "Динамика SQL"; }
-<div class="page-heading">
-    <h1>Динамика SQL</h1>
-    <p>Одна сохранённая SQL-запись с предупреждением учитывается один раз. События входа и отключения не учитываются.</p>
-</div>
+@{
+    ViewData["Title"] = "Динамика";
+    var values = Model.Dashboard?.Buckets.Select(bucket => bucket.SuspiciousSqlEvents).ToArray();
+}
+<h1>Динамика SQL</h1>
 <partial name="_AuditPeriod" model="Model" />
-@if (Model.HistoryConfirmed && Model.Dashboard is { } dashboard)
+@if (Model.HasSavedHistory && Model.Dashboard is { } dashboard && values is not null)
 {
-    var values = dashboard.Buckets.Select(bucket => bucket.SuspiciousSqlEvents).ToArray();
-    var total = values.Sum();
-    var peak = values.Max();
-    if (total == 0)
+    <p>Предупреждений за период: @Model.TotalWarnings</p>
+    @if (values.Sum() == 0)
     {
-        <p class="surface empty-state">Нет сохранённых SQL-событий с предупреждениями за этот период.</p>
+        <p class="muted">сохранённых SQL-событий с предупреждениями нет</p>
     }
-    else
-    {
-        <figure class="chart">
-            <figcaption><span class="metric-label" id="trend-label">Подозрительные SQL-события</span><strong data-count="@total">@total</strong></figcaption>
-            <div class="plot">
-                <div class="plot-axis" aria-hidden="true"><span>@peak</span><span>0</span></div>
-                <svg viewBox="0 0 240 62" preserveAspectRatio="none" role="img" aria-labelledby="trend-label" aria-describedby="trend-summary">
-                    <line x1="0" y1="1" x2="240" y2="1" class="plot-gridline" />
-                    <line x1="0" y1="61" x2="240" y2="61" class="plot-gridline" />
-                    @for (var i = 0; i < values.Length; i++)
-                    {
-                        var count = values[i];
-                        if (count == 0) continue;
-                        var height = Math.Max(1, count * 58 / peak);
-                        <rect x="@(i * 20 + 3)" y="@(61 - height)" width="14" height="@height" rx="2"><title>@Model.Window.BucketStart(i).ToString("HH:mm")–@Model.Window.BucketStart(i + 1).ToString("HH:mm") UTC: @count</title></rect>
-                    }
-                </svg>
-            </div>
-            <div class="plot-time" aria-hidden="true"><span>@Model.Window.Start.ToString("HH:mm")</span><span>@Model.Window.End.ToString("HH:mm")</span></div>
-            <p class="sr-only" id="trend-summary">Всего: @total. Пик: @peak за @Model.Period.BucketLabel.</p>
-        </figure>
-        <details class="disclosure">
-            <summary>Значения по интервалам</summary>
-            <div class="table" role="region" aria-label="Динамика SQL по интервалам" tabindex="0"><table>
-                <caption class="sr-only">Сохранённые записи: ноль не подтверждает отсутствие активности</caption>
-                <thead><tr><th scope="col">Начало (UTC)</th><th scope="col">Подозрительные SQL-события</th></tr></thead>
-                <tbody>@for (var i = 0; i < values.Length; i++)
-                {
-                    <tr><th scope="row">@Model.Window.BucketStart(i).ToString("dd.MM HH:mm")</th><td>@values[i]</td></tr>
-                }</tbody>
-            </table></div>
-        </details>
-    }
+    var chart = TrendChartModel.Create(values, Model.Window, "SQL-события с предупреждениями по интервалам");
+    <partial name="_TrendChart" model="chart" />
+    <h2>Значения по интервалам</h2>
+    <table>
+        <tr><th>Интервал (UTC)</th><th class="num">Подключения</th><th class="num">Завершения</th><th class="num">Ошибки входа</th><th class="num">Записи pgAudit</th><th class="num">SQL-события с предупреждениями</th></tr>
+        @for (var i = 0; i < dashboard.Buckets.Count; i++)
+        {
+            var bucket = dashboard.Buckets[i];
+            <tr><td>@Model.Window.BucketStart(i).ToString("dd.MM HH:mm")</td><td class="num">@bucket.Connections</td><td class="num">@bucket.Disconnections</td><td class="num">@bucket.LoginFailures</td><td class="num">@bucket.Statements</td><td class="num">@bucket.SuspiciousSqlEvents</td></tr>
+        }
+        <tr><td>Всего</td><td class="num">@dashboard.Buckets.Sum(item => item.Connections)</td><td class="num">@dashboard.Buckets.Sum(item => item.Disconnections)</td><td class="num">@dashboard.Buckets.Sum(item => item.LoginFailures)</td><td class="num">@dashboard.Buckets.Sum(item => item.Statements)</td><td class="num">@dashboard.Buckets.Sum(item => item.SuspiciousSqlEvents)</td></tr>
+    </table>
+    <h2>Сводка по правилам</h2>
+    <table>
+        <tr><th>Правило</th><th class="num">Срабатываний за период</th></tr>
+        @foreach (var rule in AuditRules.Catalog)
+        {
+            <tr><td>@rule.Label</td><td class="num">@Model.RuleCount(rule.Code)</td></tr>
+        }
+    </table>
 }

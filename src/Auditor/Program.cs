@@ -1,10 +1,22 @@
 using Auditor;
+using Microsoft.AspNetCore.Authentication.Cookies;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Configuration["AllowedHosts"] ??= "localhost;127.0.0.1;[::1]";
 builder.Services.AddRazorPages();
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
+{
+    options.LoginPath = "/Login";
+    options.AccessDeniedPath = "/Login";
+    options.Cookie.Name = "auditor_auth";
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Lax;
+    options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+    options.ExpireTimeSpan = TimeSpan.FromHours(12);
+    options.SlidingExpiration = true;
+});
+builder.Services.AddAuthorization();
 builder.Services.AddSingleton<AuditorOptions>();
-builder.Services.AddSingleton(s => new AuditRules(s.GetRequiredService<AuditorOptions>().TrustedAddresses));
 builder.Services.AddSingleton(s =>
 {
     var options = s.GetRequiredService<AuditorOptions>();
@@ -19,11 +31,14 @@ app.Use(async (context, next) =>
 {
     context.Response.Headers.CacheControl = "no-store";
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
+    context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
     await next(context);
 });
+app.UseAuthentication();
+app.UseAuthorization();
 app.UseStaticFiles();
-app.MapRazorPages();
+var pages = app.MapRazorPages();
+if (app.Services.GetRequiredService<AuditorOptions>().PanelConfigured) pages.RequireAuthorization();
 app.MapGet("/health/sources", (ProfileState state) =>
 {
     var view = state.Current;

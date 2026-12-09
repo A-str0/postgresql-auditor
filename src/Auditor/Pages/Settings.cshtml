@@ -1,21 +1,14 @@
 @page
 @model SettingsModel
 @{ ViewData["Title"] = "Настройки"; }
-<div class="page-heading">
-    <h1>Настройки подключения</h1>
-</div>
-@if (Model.Error is not null) { <p class="notice" role="alert">@Model.Error</p> }
-<div class="settings-grid">
-    <form method="post" class="surface settings-form" aria-label="Параметры PostgreSQL">
-        <div class="field"><label asp-for="Host">Хост</label><input asp-for="Host" required maxlength="253" spellcheck="false"></div>
-        <div class="field"><label asp-for="Port">Порт</label><input asp-for="Port" required min="1" max="65535"></div>
-        <div class="field"><label asp-for="Database">База данных</label><input asp-for="Database" required maxlength="63" spellcheck="false"></div>
-        <div class="field"><label asp-for="UserName">Роль PostgreSQL</label><input asp-for="UserName" required maxlength="63" autocomplete="username" spellcheck="false"></div>
-        <div class="field"><label for="password">Пароль</label><input type="password" id="password" name="password" required maxlength="1024" autocomplete="current-password"></div>
-        <button type="submit" aria-describedby="activation-help">Проверить и активировать</button>
-        <p id="activation-help" class="section-intro">После проверки новый профиль заменит текущий до перезапуска.</p>
-    </form>
-    <div class="surface settings-help">
-        <p>Роль наблюдателя не должна быть superuser. Режим TLS клиента PostgreSQL: <strong>@Model.Transport</strong>.</p>
-    </div>
-</div>
+<h1>Настройки подкл</h1>
+@if (Model.Error is not null) { <p class="message message-error">@Model.Error</p> }
+<form method="post">
+    <p class="field"><label class="field-label" for="Host">Хост</label><input type="text" id="Host" name="Host" value="@Model.Host" required maxlength="253"></p>
+    <p class="field"><label class="field-label" for="Port">Порт</label><input type="number" id="Port" name="Port" value="@Model.Port" required min="1" max="65535"></p>
+    <p class="field"><label class="field-label" for="Database">База данных</label><input type="text" id="Database" name="Database" value="@Model.Database" required maxlength="63"></p>
+    <p class="field"><label class="field-label" for="UserName">Роль</label><input type="text" id="UserName" name="UserName" value="@Model.UserName" required maxlength="63"></p>
+    <p class="field"><label class="field-label" for="password">Пароль</label><input type="password" id="password" name="password" required maxlength="1024"></p>
+    <button type="submit" class="primary">Подключить</button>
+</form>
+<p class="muted">TLS: @Model.Transport</p>

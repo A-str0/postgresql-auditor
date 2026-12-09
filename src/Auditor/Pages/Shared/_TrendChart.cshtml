@@ -1,0 +1,35 @@
+@model TrendChartModel
+@{
+    var max = Model.Values.Count == 0 ? 0 : Model.Values.Max();
+    const int width = 1160;
+    const int height = 200;
+    const int left = 8;
+    const int barWidth = 88;
+    const int barGap = 8;
+    const int axisY = 168;
+    const int plotHeight = 140;
+}
+<svg class="chart" viewBox="0 0 @width @height" role="img" aria-label="@Model.Label">
+    @for (var level = 1; level <= 4; level++)
+    {
+        var gridY = axisY - plotHeight * level / 4;
+        <line class="chart-grid" x1="@left" y1="@gridY" x2="@(width - left)" y2="@gridY"></line>
+    }
+    @for (var i = 0; i < Model.Values.Count; i++)
+    {
+        var barHeight = max == 0 ? 0 : (int)Math.Round(Model.Values[i] * (double)plotHeight / max);
+        var x = left + i * (barWidth + barGap);
+        var label = i < Model.BucketLabels.Count ? Model.BucketLabels[i] : null;
+        <rect class="chart-bar" x="@x" y="@(axisY - barHeight)" width="@barWidth" height="@barHeight"></rect>
+        @if (Model.Values[i] > 0)
+        {
+            @:<text class="chart-value" x="@(x + barWidth / 2)" y="@(axisY - barHeight - 6)" text-anchor="middle">@Model.Values[i]</text>
+        }
+        @if (label is not null)
+        {
+            @:<text class="chart-label" x="@x" y="186" text-anchor="@(i == 0 ? "start" : "middle")">@label</text>
+        }
+    }
+    <line class="chart-axis" x1="@left" y1="@axisY" x2="@(width - left)" y2="@axisY"></line>
+    <text class="chart-label" x="@(width - left)" y="186" text-anchor="end">@Model.EndLabel</text>
+</svg>

@@ -74,9 +74,13 @@ public static class PostgresLogParser
             var obj = fields[6];
             // Store plain object identifiers only, not arbitrary text, signatures, or pgAudit's raw CSV.
             var objectName = obj is { Length: > 0 and <= 190 } && obj.All(c => char.IsLetterOrDigit(c) || c is '_' or '.' or '$') ? obj : null;
+            // pgAudit appends an unsigned row count as the optional tenth CSV field (pgaudit.log_rows).
+            long? affectedRows = fields.Count == 10 && ulong.TryParse(fields[9], NumberStyles.None, CultureInfo.InvariantCulture, out var rows)
+                && rows <= long.MaxValue ? (long)rows : null;
             return Event(AuditEventKind.Statement, command, objectName, fields[7] is "" or "<not logged>" or "<previously logged>" ? null : fields[7]) with
             {
-                PgAuditClass = fields[3] is "DDL" or "WRITE" or "ROLE" or "READ" or "FUNCTION" or "MISC" or "MISC_SET" ? fields[3] : null
+                PgAuditClass = fields[3] is "DDL" or "WRITE" or "ROLE" or "READ" or "FUNCTION" or "MISC" or "MISC_SET" ? fields[3] : null,
+                AffectedRows = affectedRows
             };
         }
         catch (JsonException) { return null; }

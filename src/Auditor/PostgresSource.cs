@@ -14,11 +14,19 @@ public sealed record SessionSnapshot(int Pid, DateTimeOffset StartedAt, string? 
 public sealed record PostgresCoverage(bool FullStatistics)
 {
     public bool? AuditSettingsObserved { get; init; }
+    /// <summary>The observed log_statement value (expected: all or mod); null when it could not be read.</summary>
+    public string? LogStatementObserved { get; init; }
 }
 public sealed record PostgresSnapshot(IReadOnlyList<SessionSnapshot> Sessions, PostgresCoverage Coverage, DateTimeOffset ReadAt)
 {
     public PrivilegeSnapshot? Privileges { get; init; }
+    public DateTimeOffset? PrivilegesReadAt { get; init; }
+    /// <summary>Non-null when the last catalog read failed; the attached privileges are the last successful snapshot.</summary>
+    public string? PrivilegesProblem { get; init; }
 }
+
+/// <summary>Thrown when the connecting role is a superuser and therefore not an acceptable observer.</summary>
+public sealed class SuperuserObserverException(string message) : InvalidOperationException(message);
 
 public sealed class PostgresSource(SslMode sslMode)
 {
@@ -40,7 +48,7 @@ public sealed class PostgresSource(SslMode sslMode)
         await using var connection = await OpenAsync(profile, ct);
         await using var command = new NpgsqlCommand("SELECT NOT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user", connection);
         if (await command.ExecuteScalarAsync(ct) is not true)
-            throw new InvalidOperationException("Use a non-superuser observer account.");
+            throw new SuperuserObserverException("Use a non-superuser observer account.");
     }
 
     internal static async Task<PostgresSnapshot> ReadSessionsAsync(NpgsqlConnection connection, CancellationToken ct)
@@ -73,26 +81,44 @@ public sealed class PostgresSource(SslMode sslMode)
             SELECT pg_catalog.pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') AND current_setting('track_activities') = 'on',
                    current_setting('log_destination', true), current_setting('log_connections', true),
                    current_setting('log_disconnections', true), current_setting('pgaudit.log', true),
-                   EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pgaudit')
+                   EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pgaudit'),
+                   current_setting('log_statement', true)
             """;
         PostgresCoverage coverage;
         await using (var command = new NpgsqlCommand(coverageSql, connection, transaction))
         await using (var reader = await command.ExecuteReaderAsync(ct))
         {
             await reader.ReadAsync(ct);
-            var destination = Options(Text(reader, 1));
-            var connections = Options(Text(reader, 2));
-            var audit = Options(Text(reader, 4));
-            coverage = new(reader.GetBoolean(0))
-            {
-                AuditSettingsObserved = destination.Contains("jsonlog") &&
-                    (connections.Contains("all") || new[] { "receipt", "authentication", "authorization" }.All(connections.Contains)) &&
-                    Text(reader, 3) == "on" && reader.GetBoolean(5) &&
-                    (audit.Contains("all") || new[] { "ddl", "role", "write" }.All(audit.Contains)) ? true : null
-            };
+            coverage = EvaluateCoverage(reader.GetBoolean(0), Text(reader, 1), Text(reader, 2), Text(reader, 3),
+                Text(reader, 4), reader.GetBoolean(5), Text(reader, 6));
         }
-        var privileges = await PrivilegeSource.ReadAsync(connection, transaction, ct);
-        return new(sessions, coverage, DateTimeOffset.UtcNow) { Privileges = privileges };
+        return new(sessions, coverage, DateTimeOffset.UtcNow);
+    }
+
+    // Expects raw current_setting() values so the observed settings stay verifiable without a live server.
+    internal static PostgresCoverage EvaluateCoverage(bool fullStatistics, string? logDestination, string? logConnections,
+        string? logDisconnections, string? pgauditLog, bool pgauditInstalled, string? logStatement)
+    {
+        var destination = Options(logDestination);
+        var connections = Options(logConnections);
+        var audit = Options(pgauditLog);
+        var statement = (Options(logStatement).FirstOrDefault() ?? "").ToLowerInvariant();
+        return new(fullStatistics)
+        {
+            LogStatementObserved = string.IsNullOrEmpty(statement) ? null : statement,
+            AuditSettingsObserved = destination.Contains("jsonlog") &&
+                (connections.Contains("all") || new[] { "receipt", "authentication", "authorization" }.All(connections.Contains)) &&
+                logDisconnections == "on" && pgauditInstalled &&
+                (audit.Contains("all") || new[] { "ddl", "role", "write" }.All(audit.Contains)) &&
+                statement is "all" or "mod" ? true : null
+        };
+    }
+
+    /// <summary>Reads the role/object catalog in its own repeatable-read transaction, independently of session polls.</summary>
+    internal static async Task<PrivilegeSnapshot> ReadPrivilegesAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+        return await PrivilegeSource.ReadAsync(connection, transaction, ct);
     }
 
     internal static string? Text(NpgsqlDataReader reader, int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);

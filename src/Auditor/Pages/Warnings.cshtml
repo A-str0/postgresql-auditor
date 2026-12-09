@@ -1,63 +1,61 @@
 @page
 @model WarningsModel
 @{ ViewData["Title"] = "Предупреждения"; var search = Model.Search; }
-<div class="page-heading">
-    <h1>Предупреждения</h1>
-</div>
-@if (Model.AddressConfigurationInvalid) { <p class="notice">Контроль адресов выключен: проверьте список доверенных IP.</p> }
-else if (!Model.AddressCheckEnabled) { <p class="section-intro">Контроль адресов выключен: список доверенных IP не задан.</p> }
+<h1>Предупреждения</h1>
 @if (Model.Source is { } source && (source.Status != "available" || source.Detail is not null || IndexModel.IsStale(source, DateTimeOffset.UtcNow)))
 {
-    <p class="notice">Loki: @(source.Status == "available" && IndexModel.IsStale(source, DateTimeOffset.UtcNow) ? "чтение устарело" : IndexModel.Status(source.Status)). @source.Detail @if (Model.Database is not null) { <text>Показаны только уже сохранённые предупреждения.</text> }</p>
+    <p class="muted">Loki: @(source.Status == "available" && IndexModel.IsStale(source, DateTimeOffset.UtcNow) ? "чтение устарело" : IndexModel.Status(source.Status))@(source.Detail is { } detail ? $" ({detail})" : ""), предупреждения из базы</p>
 }
 @if (Model.Database is { } database)
 {
-    <p class="section-intro">База: <strong>@database</strong></p>
-    <form method="get" class="filter-bar warning-filters" role="search" aria-label="Поиск предупреждений">
-        <div class="warning-search"><label for="q">Поиск</label><input id="q" name="q" type="search" value="@search.Query" maxlength="@WarningSearch.QueryLimit" placeholder="Роль, IP, объект или причина" spellcheck="false" /></div>
-        <div><label for="period">Период</label><select id="period" name="period">
-            <option value="all" selected="@(search.Period is null)">Всё сохранённое</option>
-            <option value="1h" selected="@(search.Period == "1h")">Последний час</option>
-            <option value="24h" selected="@(search.Period == "24h")">Последние 24 ч</option>
-            <option value="7d" selected="@(search.Period == "7d")">Последние 7 дней</option>
-        </select></div>
-        <div><label for="rule">Правило</label><select id="rule" name="rule">
-            <option value="" selected="@(search.Rule is null)">Все правила</option>
-            @foreach (var rule in AuditRules.Catalog)
+    <p class="page-context">база: @database</p>
+    <form method="get">
+        <p class="filter-row">Поиск: <input type="text" name="q" value="@search.Query" maxlength="@WarningSearch.QueryLimit">
+        Период: <select name="period">
+            <option value="all" selected="@(search.Period is null)">всё время</option>
+            <option value="1h" selected="@(search.Period == "1h")">1 час</option>
+            <option value="24h" selected="@(search.Period == "24h")">24 часа</option>
+            <option value="7d" selected="@(search.Period == "7d")">7 дней</option>
+        </select>
+        првило: <select name="rule">
+            <option value="" selected="@(search.Rule is null)">все</option>
+            @foreach (var rule in Model.Rules.Where(r => !r.Archived))
             {
-                <option value="@rule.Code" selected="@(search.Rule == rule.Code)">@rule.Label</option>
+                <option value="@rule.Id" selected="@(search.Rule == rule.Id)">@rule.Name (@rule.Id)</option>
             }
-        </select></div>
-        <button type="submit">Найти</button>
-        <a class="button secondary" asp-page="/Warnings">Сбросить</a>
+        </select>
+        <button type="submit">Найти</button> <a href="/Warnings">Сбросить</a> <a href="/Rules">настройки правил</a></p>
     </form>
     @if (Model.Error is null)
     {
-        @if (Model.Warnings.Count == 0) { <p class="surface empty-state">Нет сохранённых предупреждений для этого запроса.</p> }
+        @if (Model.Warnings.Count == 0) { <p>предупреждений нет</p> }
         else
         {
-            <ul class="surface warning-results" role="list">
-            @foreach (var warning in Model.Warnings)
-            {
-                var item = warning.Event;
-                <li>
-                    <strong>@warning.Reason</strong> <code>@warning.Rule</code>
-                    <div class="warning-context"><time datetime="@item.OccurredAt.ToString("O")">@item.OccurredAt.ToString("dd.MM.yyyy HH:mm:ss")</time> UTC · @item.KindLabel · Роль: @(item.Role ?? "неизвестна")</div>
-                    <div class="warning-context">@(item.ObjectName is { } name ? $"Объект: {name}" : $"Источник: {item.Client?.ToString() ?? "не указан"}")</div>
-                    <a asp-page="/History" asp-all-route-data="search.Routes(search.PageNumber, warning)">Открыть событие<span class="sr-only">: @warning.Rule, @item.Id[^8..]</span></a>
-                </li>
-            }
-            </ul>
+            <table>
+                <tr><th>Время</th><th>Правило</th><th>Причина</th><th>Роль</th><th>Объект/источник</th><th></th></tr>
+                @foreach (var warning in Model.Warnings)
+                {
+                    var item = warning.Event;
+                    <tr>
+                        <td>@item.OccurredAt.ToString("dd.MM HH:mm:ss")</td>
+                        <td>@(warning.RuleName ?? warning.Rule)@(warning.Severity is { } severity ? $" [{severity}]" : null)</td>
+                        <td>@warning.Reason</td>
+                        <td>@(item.Role ?? "неизвестна")</td>
+                        <td>@(item.ObjectName is { } name ? $"объект: {name}" : $"источник: {item.Client?.ToString() ?? "не указан"}")</td>
+                        <td><a asp-page="/History" asp-all-route-data="search.Routes(search.PageNumber, warning)">Открыть событие</a></td>
+                    </tr>
+                }
+            </table>
         }
         @if (search.PageNumber > 1 || Model.HasNext)
         {
-            <nav class="pager" aria-label="Страницы предупреждений">
-                @if (search.PageNumber > 1) { <a class="button secondary" asp-page="/Warnings" asp-all-route-data="search.Routes(search.PageNumber - 1)" rel="prev">Назад</a> }
-                <span>Страница @search.PageNumber</span>
-                @if (Model.HasNext) { <a class="button secondary" asp-page="/Warnings" asp-all-route-data="search.Routes(search.PageNumber + 1)" rel="next">Далее</a> }
-            </nav>
+            <p class="pagination">
+                @if (search.PageNumber > 1) { <a asp-page="/Warnings" asp-all-route-data="search.Routes(search.PageNumber - 1)">назад</a> }
+                <span class="page-state">Страница @search.PageNumber</span>
+                @if (Model.HasNext) { <a asp-page="/Warnings" asp-all-route-data="search.Routes(search.PageNumber + 1)">дальше</a> }
+            </p>
         }
     }
 }
-else if (Model.Error is null) { <p class="surface empty-state">Предупреждения недоступны без активного профиля и соответствующего потока Loki. <a asp-page="/Settings">Настроить подключение</a></p> }
-@if (Model.Error is not null) { <p class="notice" role="status">@Model.Error</p> }
+else if (Model.Error is null) { <p>предупреждения недоступны без профиля и Loki, <a href="/Settings">настроить</a></p> }
+@if (Model.Error is not null) { <p class="message message-error">@Model.Error</p> }

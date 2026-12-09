@@ -1,0 +1,32 @@
+@startuml
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName DejaVu Sans
+skinparam defaultFontSize 13
+skinparam shadowing false
+title Обработка события: чтение Loki, нормализация, правила, курсор
+
+participant "PostgreSQL\n(журнал)" as pg
+participant "Alloy" as alloy
+participant "Loki" as loki
+participant "LokiMonitor /\nHistoryPoller" as poller
+participant "PostgresLogParser\n+ AuditRules" as parser
+database "SQLite\n(AuditStore)" as db
+participant "Веб-интерфейс" as ui
+
+pg -> alloy: строка JSON-журнала
+alloy -> loki: отгрузка пакета
+loop каждые 5 с (250 мс в режиме догрузки)
+  poller -> loki: запрос окна от сохранённой позиции\nс перекрытием 30 с
+  loki --> poller: записи окна
+  alt окно прочитано полностью
+    poller -> parser: нормализация и оценка правил
+    parser -> db: вставка событий и предупреждений\n(дубликаты игнорируются)
+    poller -> db: продвижение позиции чтения
+  else ответ неполный (лимит/ошибка)
+    poller -> db: позиция чтения не меняется
+    poller -> db: метка неполноты истории
+  end
+end
+db -> ui: страницы обзора, истории, предупреждений
+ui --> ui: различает «нет данных»,\n«недоступен», «устарел», «неполно»
+@enduml

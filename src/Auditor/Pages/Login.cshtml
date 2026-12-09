@@ -1,0 +1,15 @@
+@page
+@model Auditor.Pages.LoginModel
+@{
+    ViewData["Title"] = "Вход";
+}
+<h1>Вход</h1>
+@if (Model.Error is { } error)
+{
+    <p class="message message-error">@error</p>
+}
+<form method="post">
+    <p><label>Логин<br><input type="text" name="Login" autocomplete="username" autofocus></label></p>
+    <p><label>Пароль<br><input type="password" name="password" autocomplete="current-password"></label></p>
+    <button type="submit">Войти</button>
+</form>

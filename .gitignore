@@ -12,3 +12,5 @@ docs/superpowers/
 docs/*.docx
 docs/*.pdf
 docs/*.pptx
+
+__pycache__/

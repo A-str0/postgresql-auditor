@@ -67,22 +67,6 @@ services:
       - loki:/loki
     ports:
       - '127.0.0.1:${DEMO_LOKI_PORT:-13100}:3100'
-  grafana:
-    image: grafana/grafana:13.0.1
-    environment:
-      GF_SECURITY_ADMIN_PASSWORD: demo-grafana
-      GF_USERS_DEFAULT_LANGUAGE: ru-RU
-      GF_FEATURE_TOGGLES_SPLASHSCREEN: 'false'
-      GF_ANALYTICS_REPORTING_ENABLED: 'false'
-      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
-      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: 'false'
-      GF_PLUGINS_PREINSTALL_DISABLED: 'true'
-    volumes:
-      - ./demo/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
-      - ./demo/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
-      - ./demo/grafana/dashboards:/var/lib/grafana/dashboards:ro
-    ports:
-      - '127.0.0.1:${DEMO_GRAFANA_PORT:-13000}:3000'
   auditor:
     image: postgres-auditor:1.0.0
     build: .
@@ -94,16 +78,12 @@ services:
       Auditor__Postgres__User: demo_observer
       Auditor__Postgres__PasswordFile: /run/secrets/observer_password
       Auditor__Postgres__SslMode: Disable
+      Auditor__Panel__User: ${DEMO_PANEL_USER:-admin}
+      Auditor__Panel__PasswordFile: /run/secrets/panel_password
       Auditor__Loki__Url: http://loki:3100
       Auditor__Loki__Source: demo
       Auditor__Loki__PostgresHost: postgres
       Auditor__Loki__PostgresPort: 5432
-      Auditor__Grafana__DashboardUrl: http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}/d/postgres-audit-demo
-      Auditor__Grafana__ExploreUrl: http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}/explore
-      Auditor__Grafana__OrgId: 1
-      Auditor__Grafana__LokiDatasourceUid: demo-loki
-      Auditor__Grafana__LokiUrl: http://loki:3100
-      Auditor__Grafana__LokiSource: demo
       Auditor__SensitiveTables__0__Database: demo
       Auditor__SensitiveTables__0__Schema: fixture
       Auditor__SensitiveTables__0__Table: sample
@@ -114,6 +94,7 @@ services:
       - audit:/data
     secrets:
       - observer_password
+      - panel_password
   log_cleanup:
     image: postgres-auditor-demo-db:18.3
     entrypoint: [/bin/sh, -ec]
@@ -124,6 +105,8 @@ services:
 secrets:
   observer_password:
     file: ./demo/postgres/observer-password.txt
+  panel_password:
+    file: ./demo/panel-password.txt
 volumes:
   pgdata:
   pglogs:

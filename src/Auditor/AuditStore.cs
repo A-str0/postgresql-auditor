@@ -57,6 +57,8 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
                         command.CommandText = """
                             CREATE TABLE IF NOT EXISTS cursors (source_key TEXT PRIMARY KEY, next_ns INTEGER NOT NULL);
                             CREATE TABLE IF NOT EXISTS history_coverage (source_key TEXT PRIMARY KEY, last_rejected_audit_ns INTEGER NOT NULL);
+                            CREATE TABLE IF NOT EXISTS rule_overrides (rule_code TEXT PRIMARY KEY, disabled INTEGER NOT NULL);
+                            CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                             CREATE TABLE IF NOT EXISTS events (
                                 id TEXT PRIMARY KEY, source_key TEXT NOT NULL, time_ns INTEGER NOT NULL, kind INTEGER NOT NULL,
                                 role TEXT, database_name TEXT NOT NULL, client TEXT, session_id TEXT, command TEXT, object_name TEXT, classification TEXT
@@ -65,14 +67,41 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
                                 event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, rule TEXT NOT NULL,
                                 reason TEXT NOT NULL, PRIMARY KEY (event_id, rule)
                             );
+                            CREATE TABLE IF NOT EXISTS rules (
+                                id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, severity TEXT NOT NULL,
+                                active INTEGER NOT NULL, archived INTEGER NOT NULL, version INTEGER NOT NULL,
+                                created_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL, last_fired_ns INTEGER
+                            );
+                            CREATE TABLE IF NOT EXISTS rule_versions (
+                                rule_id TEXT NOT NULL, version INTEGER NOT NULL, mode TEXT NOT NULL, name TEXT NOT NULL,
+                                severity TEXT NOT NULL, description TEXT NOT NULL, conditions_json TEXT NOT NULL,
+                                created_ns INTEGER NOT NULL, PRIMARY KEY (rule_id, version)
+                            );
                             CREATE INDEX IF NOT EXISTS events_target_time ON events (source_key, database_name, time_ns DESC, id DESC);
                             """;
                         await command.ExecuteNonQueryAsync(ct);
-                        foreach (var column in new[] { "session_key", "application_name", "pgaudit_class" })
+                        foreach (var column in new[] { "session_key", "application_name", "pgaudit_class", "masked_sql", "sql_mask_status",
+                            "sql_fingerprint", "classification_actions", "sensitive_object" })
                         {
                             command.CommandText = $"SELECT count(*) FROM pragma_table_info('events') WHERE name = '{column}'";
                             if ((long)(await command.ExecuteScalarAsync(ct))! != 0) continue;
                             command.CommandText = $"ALTER TABLE events ADD COLUMN {column} TEXT";
+                            await command.ExecuteNonQueryAsync(ct);
+                        }
+                        foreach (var column in new[] { "normalization_version INTEGER", "has_where INTEGER", "affected_rows INTEGER" })
+                        {
+                            var name = column.Split(' ')[0];
+                            command.CommandText = $"SELECT count(*) FROM pragma_table_info('events') WHERE name = '{name}'";
+                            if ((long)(await command.ExecuteScalarAsync(ct))! != 0) continue;
+                            command.CommandText = $"ALTER TABLE events ADD COLUMN {column}";
+                            await command.ExecuteNonQueryAsync(ct);
+                        }
+                        foreach (var column in new[] { "rule_version INTEGER", "rule_name TEXT", "severity TEXT" })
+                        {
+                            var name = column.Split(' ')[0];
+                            command.CommandText = $"SELECT count(*) FROM pragma_table_info('warnings') WHERE name = '{name}'";
+                            if ((long)(await command.ExecuteScalarAsync(ct))! != 0) continue;
+                            command.CommandText = $"ALTER TABLE warnings ADD COLUMN {column}";
                             await command.ExecuteNonQueryAsync(ct);
                         }
                         command.CommandText = """
@@ -116,14 +145,24 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         using (var command = connection.CreateCommand())
         {
             warning.Transaction = transaction;
-            warning.CommandText = "INSERT INTO warnings (event_id, rule, reason) VALUES ($id, $rule, $reason) ON CONFLICT(event_id, rule) DO NOTHING";
+            warning.CommandText = """
+                INSERT INTO warnings (event_id, rule, reason, rule_version, rule_name, severity)
+                VALUES ($id, $rule, $reason, $version, $name, $severity) ON CONFLICT(event_id, rule) DO NOTHING
+                """;
             var eventId = Add(warning, "$id", null);
             var warningRule = Add(warning, "$rule", null);
             var warningReason = Add(warning, "$reason", null);
+            var warningVersion = Add(warning, "$version", null);
+            var warningName = Add(warning, "$name", null);
+            var warningSeverity = Add(warning, "$severity", null);
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT INTO events (id, source_key, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, session_key, application_name, pgaudit_class)
-                VALUES ($id, $scope, $time, $kind, $role, $database, $client, $session, $command, $object, $classification, $sessionKey, $application, $auditClass)
+                INSERT INTO events (id, source_key, time_ns, kind, role, database_name, client, session_id, command, object_name, classification,
+                    session_key, application_name, pgaudit_class, masked_sql, sql_mask_status, sql_fingerprint, normalization_version,
+                    has_where, affected_rows, classification_actions, sensitive_object)
+                VALUES ($id, $scope, $time, $kind, $role, $database, $client, $session, $command, $object, $classification,
+                    $sessionKey, $application, $auditClass, $maskedSql, $maskStatus, $fingerprint, $normalization,
+                    $hasWhere, $affectedRows, $classificationActions, $sensitiveObject)
                 ON CONFLICT(id) DO UPDATE SET
                     session_key = COALESCE(events.session_key, excluded.session_key),
                     application_name = COALESCE(events.application_name, excluded.application_name),
@@ -133,13 +172,17 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
                     OR (events.pgaudit_class IS NULL AND excluded.pgaudit_class IS NOT NULL)
                 """;
             Add(command, "$scope", scope);
-            var names = new[] { "$id", "$time", "$kind", "$role", "$database", "$client", "$session", "$command", "$object", "$classification", "$sessionKey", "$application", "$auditClass" };
+            var names = new[] { "$id", "$time", "$kind", "$role", "$database", "$client", "$session", "$command", "$object", "$classification",
+                "$sessionKey", "$application", "$auditClass", "$maskedSql", "$maskStatus", "$fingerprint", "$normalization",
+                "$hasWhere", "$affectedRows", "$classificationActions", "$sensitiveObject" };
             var values = names.Select(name => Add(command, name, null)).ToArray();
             foreach (var record in events)
             {
                 ct.ThrowIfCancellationRequested();
                 var item = record.Event;
-                object?[] row = [item.Id, item.TimestampNs, (int)item.Kind, item.Role, item.Database, item.Client?.ToString(), item.SessionId, item.Command, item.ObjectName, item.Classification, item.SessionKey, item.ApplicationName, item.PgAuditClass];
+                object?[] row = [item.Id, item.TimestampNs, (int)item.Kind, item.Role, item.Database, item.Client?.ToString(), item.SessionId, item.Command, item.ObjectName, item.Classification,
+                    item.SessionKey, item.ApplicationName, item.PgAuditClass, item.MaskedSql, item.SqlMaskStatus, item.SqlFingerprint, item.NormalizationVersion,
+                    item.HasWhere, item.AffectedRows, item.ClassificationActions, item.SensitiveObject];
                 for (var i = 0; i < row.Length; i++) values[i].Value = row[i] ?? DBNull.Value;
                 await command.ExecuteNonQueryAsync(ct);
                 eventId.Value = item.Id;
@@ -147,6 +190,9 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
                 {
                     warningRule.Value = w.Rule;
                     warningReason.Value = w.Reason;
+                    warningVersion.Value = (object?)w.Version ?? DBNull.Value;
+                    warningName.Value = (object?)w.Name ?? DBNull.Value;
+                    warningSeverity.Value = (object?)w.Severity ?? DBNull.Value;
                     await warning.ExecuteNonQueryAsync(ct);
                 }
             }
@@ -207,7 +253,8 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         await using var connection = await OpenAsync(ct);
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, application_name, pgaudit_class, session_key
+            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, application_name, pgaudit_class, session_key,
+                masked_sql, sql_mask_status, sql_fingerprint, normalization_version, has_where, affected_rows, classification_actions, sensitive_object
             FROM events WHERE source_key = $scope AND database_name = $database
             """;
         if (id is not null) { command.CommandText += " AND id = $id"; Add(command, "$id", id); }
@@ -296,7 +343,9 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     private const string WarningRows = """
-        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, e.application_name, e.pgaudit_class, e.session_key, w.rule, w.reason
+        SELECT e.id, e.time_ns, e.kind, e.role, e.database_name, e.client, e.session_id, e.command, e.object_name, e.classification, e.application_name, e.pgaudit_class, e.session_key,
+            e.masked_sql, e.sql_mask_status, e.sql_fingerprint, e.normalization_version, e.has_where, e.affected_rows, e.classification_actions, e.sensitive_object,
+            w.rule, w.reason, w.rule_version, w.rule_name, w.severity
         """;
     private const string WarningTarget = """
         FROM events e JOIN warnings w ON w.event_id = e.id WHERE e.source_key = $scope AND e.database_name = $database
@@ -311,7 +360,12 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     }
 
     private static AuditWarning ReadWarning(SqliteDataReader reader) =>
-        new(ReadEvent(reader), reader.GetString(13), reader.GetString(14));
+        new(ReadEvent(reader), reader.GetString(21), reader.GetString(22))
+        {
+            RuleVersion = reader.IsDBNull(23) ? null : reader.GetInt32(23),
+            RuleName = Text(reader, 24),
+            Severity = Text(reader, 25)
+        };
 
     public async Task<AuditDashboard> ReadDashboardAsync(string scope, string database, AuditDashboardWindow window, CancellationToken ct)
     {
@@ -364,10 +418,211 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
         return new(buckets, cursor is { } ns ? DateTimeOffset.UnixEpoch.AddTicks(ns / 100) : null, recent, topRoles);
     }
 
+    /// <summary>Counts warnings per catalog rule code inside the half-open window. Rules without firings are absent.</summary>
+    public async Task<IReadOnlyDictionary<string, int>> ReadRuleCountsAsync(string scope, string database, AuditDashboardWindow window, CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT w.rule, count(*) FROM warnings w JOIN events e ON e.id = w.event_id
+            WHERE e.source_key = $scope AND e.database_name = $database
+              AND e.time_ns >= $start AND e.time_ns < $end
+              AND w.rule IN (SELECT value FROM json_each($rules))
+            GROUP BY w.rule
+            """;
+        Add(command, "$scope", scope); Add(command, "$database", database);
+        Add(command, "$start", AuditDashboardWindow.Nanoseconds(window.Start));
+        Add(command, "$end", AuditDashboardWindow.Nanoseconds(window.End));
+        Add(command, "$rules", JsonSerializer.Serialize(AuditRules.Catalog.Select(rule => rule.Code)));
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) counts[reader.GetString(0)] = (int)reader.GetInt64(1);
+        return counts;
+    }
+
     private const string DdlRecordsInWindow = """
         time_ns >= $start AND time_ns < $end AND kind = $statement
         AND role IS NOT NULL AND pgaudit_class IN ('DDL', 'WRITE')
         """;
+
+    private const string TrustedAddressesKey = "trusted_addresses";
+
+    /// <summary>Reads persisted rule overrides. Unknown rule codes and values are ignored rather than trusted.</summary>
+    public async Task<RuleSettings> ReadRuleSettingsAsync(CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT rule_code FROM rule_overrides WHERE disabled <> 0";
+        var disabled = new HashSet<string>(StringComparer.Ordinal);
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                if (AuditRules.Catalog.Any(rule => rule.Code == reader.GetString(0)))
+                    disabled.Add(reader.GetString(0));
+        command.CommandText = "SELECT value FROM app_settings WHERE key = $key";
+        Add(command, "$key", TrustedAddressesKey);
+        var overrideText = (string?)await command.ExecuteScalarAsync(ct);
+        return new(disabled, overrideText is null ? null : RuleConfiguration.TryParseAddresses(overrideText, out _, out _) ? overrideText : null);
+    }
+
+    /// <summary>
+    /// Replaces the persisted rule overrides. <paramref name="trustedAddresses"/> is a normalized comma-separated
+    /// list; an empty string is an explicit override that disables the address check.
+    /// </summary>
+    public async Task SaveRuleSettingsAsync(IReadOnlySet<string> disabledRules, string trustedAddresses, CancellationToken ct)
+    {
+        foreach (var code in disabledRules)
+            if (!AuditRules.Catalog.Any(rule => rule.Code == code))
+                throw new ArgumentOutOfRangeException(nameof(disabledRules), $"Unknown rule code: {code}.");
+        if (!RuleConfiguration.TryParseAddresses(trustedAddresses, out _, out var error))
+            throw new ArgumentOutOfRangeException(nameof(trustedAddresses), error);
+        await using var connection = await OpenAsync(ct);
+        using var transaction = connection.BeginTransaction();
+        using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = "DELETE FROM rule_overrides";
+            await command.ExecuteNonQueryAsync(ct);
+            command.CommandText = "INSERT INTO rule_overrides (rule_code, disabled) VALUES ($code, 1)";
+            var code = Add(command, "$code", null);
+            foreach (var item in disabledRules)
+            {
+                code.Value = item;
+                await command.ExecuteNonQueryAsync(ct);
+            }
+            command.CommandText = """
+                INSERT INTO app_settings (key, value) VALUES ($key, $value)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """;
+            Add(command, "$key", TrustedAddressesKey);
+            Add(command, "$value", trustedAddresses);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        ct.ThrowIfCancellationRequested();
+        transaction.Commit();
+    }
+
+    public async Task<IReadOnlyList<RuleDefinition>> LoadRulesAsync(CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT r.id, r.name, r.description, r.severity, r.active, r.archived, r.version, r.created_ns, r.updated_ns, r.last_fired_ns, v.mode, v.conditions_json
+            FROM rules r JOIN rule_versions v ON v.rule_id = r.id AND v.version = r.version
+            ORDER BY r.archived, r.name
+            """;
+        var rules = new List<RuleDefinition>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            rules.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                reader.GetInt32(4) != 0, reader.GetInt32(5) != 0, reader.GetInt32(6),
+                DateTimeOffset.UnixEpoch.AddTicks(reader.GetInt64(7) / 100), DateTimeOffset.UnixEpoch.AddTicks(reader.GetInt64(8) / 100),
+                reader.GetString(10), ParseConditions(reader.GetString(11)))
+            { LastFiredNs = reader.IsDBNull(9) ? null : reader.GetInt64(9) });
+        return rules;
+    }
+
+    /// <summary>Saves a rule with optimistic concurrency: expectedVersion 0 creates the rule as version 1.</summary>
+    public async Task<RuleDefinition> SaveRuleAsync(RuleDefinition rule, int expectedVersion, CancellationToken ct)
+    {
+        if (RuleEngine.ValidateRule(rule) is { } invalid) throw new ArgumentOutOfRangeException(nameof(rule), invalid);
+        var now = timeProvider.GetUtcNow();
+        await using var connection = await OpenAsync(ct);
+        using var transaction = connection.BeginTransaction();
+        using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = "SELECT count(*) FROM rules WHERE active <> 0 AND archived = 0 AND id <> $id";
+            Add(command, "$id", rule.Id);
+            var activeOthers = (long)(await command.ExecuteScalarAsync(ct))!;
+            if (rule.Active && !rule.Archived && activeOthers >= RuleEngine.MaxActiveRules)
+                throw new ArgumentOutOfRangeException(nameof(rule), $"активных правил не может быть больше {RuleEngine.MaxActiveRules}");
+            if (expectedVersion == 0)
+            {
+                command.CommandText = "INSERT INTO rules (id, name, description, severity, active, archived, version, created_ns, updated_ns) VALUES ($id, $name, $desc, $sev, $active, $archived, 1, $now, $now)";
+                rule = rule with { Version = 1, CreatedAt = now, UpdatedAt = now };
+            }
+            else
+            {
+                command.CommandText = """
+                    UPDATE rules SET name = $name, description = $desc, severity = $sev, active = $active, archived = $archived,
+                        version = version + 1, updated_ns = $now WHERE id = $id AND version = $expected
+                    """;
+                Add(command, "$expected", expectedVersion);
+                rule = rule with { Version = expectedVersion + 1, UpdatedAt = now };
+            }
+            Add(command, "$name", rule.Name); Add(command, "$desc", rule.Description);
+            Add(command, "$sev", rule.Severity); Add(command, "$active", rule.Active ? 1 : 0); Add(command, "$archived", rule.Archived ? 1 : 0);
+            Add(command, "$now", (now.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100);
+            var changed = await command.ExecuteNonQueryAsync(ct);
+            if (expectedVersion != 0 && changed == 0)
+                throw new RuleConflictException("правило изменилось, обновите страницу");
+            command.CommandText = """
+                INSERT INTO rule_versions (rule_id, version, mode, name, severity, description, conditions_json, created_ns)
+                VALUES ($id, $version, $mode, $name, $sev, $desc, $conditions, $now)
+                """;
+            Add(command, "$version", rule.Version); Add(command, "$mode", rule.Mode);
+            Add(command, "$conditions", JsonSerializer.Serialize(rule.Conditions.Select(c => new ConditionDto((int)c.Field, (int)c.Operator, c.ValueJson))));
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        ct.ThrowIfCancellationRequested();
+        transaction.Commit();
+        return rule;
+    }
+
+    /// <summary>Seeds the five template rules once, when the rules table is still empty.</summary>
+    public async Task<bool> SeedDefaultRulesAsync(IEnumerable<RuleDefinition> templates, CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT count(*) FROM rules";
+            if ((long)(await command.ExecuteScalarAsync(ct))! != 0) return false;
+        }
+        foreach (var template in templates)
+            await SaveRuleAsync(template with { Version = 0 }, 0, ct);
+        return true;
+    }
+
+    public async Task<IReadOnlyList<AuditEvent>> ReadRuleCheckEventsAsync(string scope, string database, long startNs, long endNs, int limit, CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, time_ns, kind, role, database_name, client, session_id, command, object_name, classification, application_name, pgaudit_class, session_key,
+                masked_sql, sql_mask_status, sql_fingerprint, normalization_version, has_where, affected_rows, classification_actions, sensitive_object
+            FROM events WHERE source_key = $scope AND database_name = $database AND time_ns >= $start AND time_ns < $end
+            ORDER BY time_ns DESC, id DESC LIMIT $limit
+            """;
+        Add(command, "$scope", scope); Add(command, "$database", database);
+        Add(command, "$start", startNs); Add(command, "$end", endNs); Add(command, "$limit", limit);
+        var events = new List<AuditEvent>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) events.Add(ReadEvent(reader));
+        return events;
+    }
+
+    public async Task TouchRuleFiredAsync(IReadOnlyCollection<string> ruleIds, long timestampNs, CancellationToken ct)
+    {
+        if (ruleIds.Count == 0) return;
+        await using var connection = await OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE rules SET last_fired_ns = MAX(COALESCE(last_fired_ns, 0), $time) WHERE id IN (SELECT value FROM json_each($ids))";
+        Add(command, "$ids", JsonSerializer.Serialize(ruleIds));
+        Add(command, "$time", timestampNs);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private static IReadOnlyList<RuleCondition> ParseConditions(string json)
+    {
+        try
+        {
+            var dto = JsonSerializer.Deserialize<List<ConditionDto>>(json) ?? [];
+            return dto.Select(item => new RuleCondition((RuleField)item.Field, (RuleOperator)item.Operator, item.Value)).ToArray();
+        }
+        catch (JsonException) { return []; }
+    }
+
+    private sealed record ConditionDto(int Field, int Operator, string Value);
 
     public async Task<IReadOnlySet<string>> FindSessionsAsync(string scope, string database, IReadOnlyList<string> keys, CancellationToken ct)
     {
@@ -402,7 +657,15 @@ public sealed class AuditStore(string path, AuditRetention? retention = null, Ti
     private static AuditEvent ReadEvent(SqliteDataReader reader) => new(reader.GetString(0), reader.GetInt64(1), (AuditEventKind)reader.GetInt32(2),
         Text(reader, 3), reader.GetString(4), IPAddress.TryParse(Text(reader, 5), out var ip) ? ip : null,
         Text(reader, 6), Text(reader, 7), Text(reader, 8), Text(reader, 9))
-        { ApplicationName = Text(reader, 10), PgAuditClass = Text(reader, 11), SessionKey = Text(reader, 12) };
+    {
+        ApplicationName = Text(reader, 10), PgAuditClass = Text(reader, 11), SessionKey = Text(reader, 12),
+        MaskedSql = Text(reader, 13), SqlMaskStatus = Text(reader, 14), SqlFingerprint = Text(reader, 15),
+        NormalizationVersion = reader.IsDBNull(16) ? null : reader.GetInt32(16),
+        HasWhere = reader.IsDBNull(17) ? null : reader.GetInt32(17) != 0,
+        AffectedRows = reader.IsDBNull(18) ? null : reader.GetInt64(18),
+        ClassificationActions = Text(reader, 19),
+        SensitiveObject = reader.IsDBNull(20) ? null : reader.GetInt32(20) != 0
+    };
 
     private static string? Text(SqliteDataReader reader, int index) => reader.IsDBNull(index) ? null : reader.GetString(index);
     private static SqliteParameter Add(SqliteCommand command, string name, object? value) => command.Parameters.AddWithValue(name, value ?? DBNull.Value);

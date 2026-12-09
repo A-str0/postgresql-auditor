@@ -1,0 +1,35 @@
+@page
+@model RulesModel
+@{ ViewData["Title"] = "Правила"; }
+<h1>Правила</h1>
+<p><a href="/Rules/Edit">новое правило</a> · изменения применяются к новым событиям</p>
+@if (Model.Error is not null)
+{
+    <p class="message message-error">@Model.Error</p>
+}
+else
+{
+    <table>
+        <tr><th>Название</th><th>Код</th><th>Критичность</th><th>Активно</th><th>Версия</th><th>Обновлено</th><th>Последнее срабатывание</th><th></th></tr>
+        @foreach (var rule in Model.Rules)
+        {
+            <tr>
+                <td>@rule.Name@(rule.Archived ? " (архив)" : null)</td>
+                <td>@rule.Id</td>
+                <td>@RulesModel.SeverityLabel(rule.Severity)</td>
+                <td>@(rule.Active && !rule.Archived ? "да" : "нет")</td>
+                <td>@rule.Version</td>
+                <td>@rule.UpdatedAt.ToString("dd.MM HH:mm")</td>
+                <td>@(rule.LastFiredNs is { } fired ? DateTimeOffset.UnixEpoch.AddTicks(fired / 100).ToString("dd.MM HH:mm:ss") : "—")</td>
+                <td>
+                    <a href="/Rules/Edit?id=@rule.Id">изменить</a> ·
+                    <a href="/Rules/Edit?id=@rule.Id&copy=1">копировать</a>
+                </td>
+            </tr>
+        }
+    </table>
+    if (Model.Rules.Count == 0)
+    {
+        <p>правил пока нет, создайте первое</p>
+    }
+}

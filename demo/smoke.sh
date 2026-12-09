@@ -8,7 +8,6 @@ export NO_PROXY="127.0.0.1,localhost,${NO_PROXY:-}"
 export no_proxy="$NO_PROXY"
 auditor=http://127.0.0.1:${DEMO_AUDITOR_PORT:-18080}
 loki=http://127.0.0.1:${DEMO_LOKI_PORT:-13100}
-grafana=http://127.0.0.1:${DEMO_GRAFANA_PORT:-13000}
 wait_for() {
   local title=$1; shift
   local deadline=$((SECONDS + ${SMOKE_TIMEOUT:-90}))
@@ -35,16 +34,9 @@ messages = [json.loads(line)["message"] for stream in result for _, line in stre
 assert len(messages) == 2 and all(m.startswith("AUDIT: ") for m in messages), messages
 ' 2>/dev/null
 }
-grafana_event() {
-  get -u admin:demo-grafana -G --data-urlencode "query=$query" --data-urlencode "start=$start" "$grafana/api/datasources/proxy/uid/demo-loki/loki/api/v1/query_range" 2>/dev/null | grep -F "$marker" >/dev/null
-}
 wait_for 'marker in PostgreSQL → Alloy → Loki' loki_event
 "${compose[@]}" exec -T postgres sh -c 'grep -hF "$1" /var/log/postgresql/audit/*.json' sh "$marker" |
   python3 -c 'import json,sys; messages = [json.loads(line)["message"] for line in sys.stdin]; assert any(m.startswith("statement:") for m in messages), messages'
-get -u admin:demo-grafana "$grafana/api/datasources/uid/demo-loki" | grep -q '"type":"loki"'
-wait_for 'same marker in Grafana datasource (Explore backend)' grafana_event
-grafana_dashboard() { get -u admin:demo-grafana "$grafana/api/dashboards/uid/postgres-audit-demo" >/dev/null 2>&1; }
-wait_for 'provisioned PostgreSQL Audit Demo dashboard' grafana_dashboard
 auditor_event() {
   get "$auditor/History" 2>/dev/null | python3 -c '
 import re, sys
@@ -53,5 +45,5 @@ assert len(rows) == 2 and all(any(f"<td>{command}</td>" in row for row in rows) 
 ' "$marker" 2>/dev/null
 }
 wait_for 'same marker in normalized Auditor history' auditor_event
-printf 'PASS native statement echo at PostgreSQL only; 2 pgAudit records in Loki and Auditor; Grafana provisioned (%s)\n' "$marker"
+printf 'PASS native statement echo at PostgreSQL only; 2 pgAudit records in Loki and Auditor (%s)\n' "$marker"
 if [[ ${1:-} == --full ]]; then python3 demo/acceptance.py; fi

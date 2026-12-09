@@ -63,7 +63,7 @@ public sealed class ProfileState(Func<ConnectionProfile, CancellationToken, Task
         lock (gate)
         {
             if (view.Lease is null)
-                view = view with { Postgres = new("unavailable", null, "Не удалось активировать профиль PostgreSQL из настроек запуска.") };
+                view = view with { Postgres = new("unavailable", null, "не удалось активировать профиль из настроек запуска") };
         }
     }
 
@@ -73,7 +73,7 @@ public sealed class ProfileState(Func<ConnectionProfile, CancellationToken, Task
         {
             if (view.Lease != lease) return;
             view = snapshot is null
-                ? view with { Postgres = new("unavailable", view.Postgres.LastSuccess, "Не удалось прочитать снимок PostgreSQL.") }
+                ? view with { Postgres = new("unavailable", view.Postgres.LastSuccess, "не удалось прочитать снимок PostgreSQL") }
                 : view with { Snapshot = snapshot, Postgres = new("available", snapshot.ReadAt) };
         }
     }

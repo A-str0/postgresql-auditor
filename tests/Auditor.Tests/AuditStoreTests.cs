@@ -179,6 +179,61 @@ public sealed class AuditStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task RuleCountsGroupCatalogRulesWithinTheHalfOpenWindowScopeAndDatabase()
+    {
+        var clock = new TestClock();
+        var window = new AuditDashboardWindow(clock.Now, TimeSpan.FromHours(1));
+        var store = new AuditStore(path, clock: clock);
+        var start = TimestampNs(window.Start);
+        var end = TimestampNs(window.End);
+        NormalizedAuditRecord Row(int id, long at, string db, params RuleWarning[] warnings) =>
+            Record(id, at, database: db) with { Warnings = warnings };
+        await store.SaveBatchAsync("target", end, [
+            Row(1, start, "demo", new RuleWarning(AuditRules.WideUpdate, "r"), new RuleWarning(AuditRules.WideDelete, "r")),
+            Row(2, end - 1, "demo", new RuleWarning(AuditRules.WideUpdate, "r")),
+            Row(3, start, "demo", new RuleWarning("stale-code", "r")),
+            Row(4, start - 1, "demo", new RuleWarning(AuditRules.WideUpdate, "r")),
+            Row(5, end, "demo", new RuleWarning(AuditRules.WideUpdate, "r")),
+            Row(6, start, "other", new RuleWarning(AuditRules.WideUpdate, "r")),
+        ], None);
+        await store.SaveBatchAsync("other", end, [Row(7, start, "demo", new RuleWarning(AuditRules.WideUpdate, "r"))], None);
+
+        var counts = await store.ReadRuleCountsAsync("target", "demo", window, None);
+        Assert.Equal(2, counts[AuditRules.WideUpdate]);
+        Assert.Equal(1, counts[AuditRules.WideDelete]);
+        Assert.DoesNotContain(AuditRules.UnknownAddress, counts.Keys);
+        Assert.DoesNotContain("stale-code", counts.Keys);
+    }
+
+    [Fact]
+    public async Task RuleSettingsRoundTripKeepsEmptyOverrideAndRejectsUnknownInput()
+    {
+        var store = new AuditStore(path);
+        Assert.Empty((await store.ReadRuleSettingsAsync(None)).DisabledRules);
+        Assert.Null((await store.ReadRuleSettingsAsync(None)).TrustedAddressesOverride);
+
+        await store.SaveRuleSettingsAsync(new HashSet<string> { AuditRules.WideDelete }, "192.0.2.9, 2001:db8::1", None);
+        var saved = await store.ReadRuleSettingsAsync(None);
+        Assert.Equal(new HashSet<string> { AuditRules.WideDelete }, saved.DisabledRules);
+        Assert.Equal("192.0.2.9, 2001:db8::1", saved.TrustedAddressesOverride);
+
+        // An explicitly empty override must survive a round trip: it disables the address check.
+        await store.SaveRuleSettingsAsync(new HashSet<string>(), "", None);
+        var empty = await store.ReadRuleSettingsAsync(None);
+        Assert.Empty(empty.DisabledRules);
+        Assert.Equal("", empty.TrustedAddressesOverride);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            store.SaveRuleSettingsAsync(new HashSet<string> { "stale-code" }, "192.0.2.9", None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            store.SaveRuleSettingsAsync(new HashSet<string>(), "192.0.2.9, broken", None));
+        // A failed save leaves the previous overrides intact.
+        var unchanged = await store.ReadRuleSettingsAsync(None);
+        Assert.Empty(unchanged.DisabledRules);
+        Assert.Equal("", unchanged.TrustedAddressesOverride);
+    }
+
+    [Fact]
     public async Task RetentionDropsExpiredAndOldestEventsAcrossScopesAndCascadesWarningsWithoutResettingCursors()
     {
         var clock = new TestClock();

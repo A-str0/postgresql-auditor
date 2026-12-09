@@ -2,52 +2,154 @@
 @model IndexModel
 @{
     ViewData["Title"] = "Обзор";
+    var snapshotStale = Model.View.Postgres.Status != "available" || IndexModel.IsStale(Model.View.Postgres, Model.Now);
 }
-<section class="page-heading overview-heading" aria-labelledby="overview-title">
-    <div>
-        <h1 id="overview-title">Обзор аудита</h1>
-        @if (Model.View.Lease is { Profile: var profile })
+<h1>Обзор</h1>
+@if (Model.View.Lease is { Profile: var profile })
+{
+    <p class="page-context">Профиль: @profile.Database на @profile.Host:@profile.Port (роль @profile.User)</p>
+}
+else
+{
+    <p class="page-context">нет активного профиля, <a href="/Settings">подключится</a></p>
+}
+<div class="status-group">
+    @foreach (var (name, source) in new[] { ("PostgreSQL", Model.View.Postgres), ("Loki", Model.View.Loki) })
+    {
+        var stale = IndexModel.IsStale(source, Model.Now);
+        var status = source.Status == "available" && stale ? "данные устарели" : IndexModel.Status(source.Status);
+        var tone = source.Status switch
         {
-            <p><strong>@profile.Database</strong> <span class="muted">· @profile.Host:@profile.Port (роль @profile.User)</span></p>
-        }
-        else
+            "available" => stale ? "warn" : "ok",
+            "unavailable" => "err",
+            "incomplete" => "warn",
+            _ => "muted"
+        };
+        <p class="status"><span class="dot dot-@tone"></span>@name: @status
+            @if (source.LastSuccess is { } last)
+            {
+                <text>(@last.ToString("dd.MM HH:mm"))</text>
+            }
+        </p>
+        @if (source.Detail is not null)
         {
-            <p>Нет активного профиля. <a asp-page="/Settings">Настроить подключение</a></p>
+            <p class="status-detail">@source.Detail</p>
         }
+        @if (name == "PostgreSQL" && Model.View.Snapshot is { } sourceSnapshot)
+        {
+            @if (sourceSnapshot.Coverage.AuditSettingsObserved == true)
+            {
+                <p class="status-detail">журналирование подтверждено: JSON-журнал и pgAudit, log_statement=@(sourceSnapshot.Coverage.LogStatementObserved ?? "неизвестно")</p>
+            }
+            else
+            {
+                <p class="status-detail">журналирование источника не подтверждено, log_statement=@(sourceSnapshot.Coverage.LogStatementObserved ?? "неизвестно")</p>
+            }
+        }
+    }
+    @if (Model.View.Snapshot is { } sessionSnapshot)
+    {
+        <div class="cards"><div class="card"><div class="card-value">@Model.SessionCount</div><div class="card-label">Сеансы сейчас</div><div class="card-note">снимок @sessionSnapshot.ReadAt.ToString("dd.MM HH:mm:ss")</div></div></div>
+        @if (Model.View.Postgres.Status == "unavailable")
+        {
+            <p class="status-detail">PostgreSQL недоступен, показан последний снимок</p>
+        }
+        else if (snapshotStale)
+        {
+            <p class="status-detail">снимок устарел, показано последнее чтение</p>
+        }
+        @if (!sessionSnapshot.Coverage.FullStatistics)
+        {
+            <p class="status-detail">чтение неполное: часть сеансов может быть не видна</p>
+        }
+    }
+    else
+    {
+        <p class="status-detail">снимок сеансов ещё не получен</p>
+    }
+</div>
+@if (Model.HasSavedHistory && Model.Dashboard is { } dashboard)
+{
+    <h2>События за период</h2>
+    <div class="cards">
+        <div class="card"><div class="card-value">@Model.TotalConnections</div><div class="card-label">Успешные подключения</div></div>
+        <div class="card"><div class="card-value">@Model.TotalDisconnections</div><div class="card-label">Завершения сеансов</div></div>
+        <div class="card"><div class="card-value">@Model.TotalLoginFailures</div><div class="card-label">Ошибки входа</div></div>
+        <div class="card"><div class="card-value">@Model.TotalStatements</div><div class="card-label">Записи pgAudit</div></div>
+        <div class="card"><div class="card-value">@Model.TotalSuspiciousSqlEvents</div><div class="card-label">SQL-события с предупреждениями</div></div>
     </div>
-    <div class="overview-actions">
-        @if (Model.View.Lease is not null)
+}
+<partial name="_AuditPeriod" model="Model" />
+@if (Model.HasSavedHistory && Model.Dashboard is { } trend)
+{
+    <h2>Динамика SQL-событий с предупреждениями</h2>
+    var chart = TrendChartModel.Create(trend.Buckets.Select(bucket => bucket.SuspiciousSqlEvents).ToArray(), Model.Window,
+        "SQL-события с предупреждениями по интервалам");
+    <partial name="_TrendChart" model="chart" />
+    <table>
+        <tr><th>Интервал (UTC)</th><th class="num">Подключения</th><th class="num">Завершения</th><th class="num">Ошибки входа</th><th class="num">Записи pgAudit</th><th class="num">С предупреждениями</th></tr>
+        @for (var i = 0; i < trend.Buckets.Count; i++)
         {
-            <a class="button" asp-page="/Warnings">Открыть предупреждения</a>
-            <a class="button secondary" asp-page="/Settings">Настройки</a>
+            var bucket = trend.Buckets[i];
+            <tr><td>@Model.Window.BucketStart(i).ToString("dd.MM HH:mm")</td><td class="num">@bucket.Connections</td><td class="num">@bucket.Disconnections</td><td class="num">@bucket.LoginFailures</td><td class="num">@bucket.Statements</td><td class="num">@bucket.SuspiciousSqlEvents</td></tr>
         }
-        @if (Model.GrafanaLink is { } grafana)
+    </table>
+}
+@if (Model.HasSavedHistory && Model.Dashboard is { TopRoles: { Count: > 0 } top })
+{
+    <h2>Топ DDL/WRITE</h2>
+    <table>
+        <tr><th>Роль</th><th class="num">DDL</th><th class="num">WRITE</th><th class="num">Всего</th><th>История</th></tr>
+        @foreach (var role in top.Take(3))
         {
-            <a class="button secondary" href="@grafana" target="_blank" rel="noopener noreferrer">Открыть Grafana <span aria-hidden="true">↗</span><span class="sr-only"> (новая вкладка)</span></a>
+            <tr>
+                <td>@role.Role</td><td class="num">@role.DdlRecords</td><td class="num">@role.WriteRecords</td><td class="num">@role.Total</td>
+                <td><a asp-page="/History" asp-all-route-data="Model.DdlRoutes(role.Role, AuditDdlFilter.Combined)">открыть</a></td>
+            </tr>
         }
-    </div>
-</section>
-
-<section aria-labelledby="sources-title" class="section-block overview-section">
-    <h2 id="sources-title">Источники</h2>
-    <div class="source-grid">
-        @foreach (var (name, source) in new[] { ("PostgreSQL", Model.View.Postgres), ("Loki", Model.View.Loki) })
-        {
-            var stale = IndexModel.IsStale(source, Model.Now);
-            var status = source.Status == "available" && stale ? "Данные устарели" : IndexModel.Status(source.Status);
-            var tone = source.Status == "available" && !stale && source.Detail is null ? "ok"
-                : source.Status == "unavailable" ? "danger" : "pending";
-            <article class="source-item">
-                <div class="source-heading"><h3>@name</h3><span class="badge @tone">@status</span></div>
-                <p class="source-time">Успешное чтение:
-                    @if (source.LastSuccess is { } last)
-                    {
-                        <time datetime="@last.ToString("O")">@last.ToString("dd.MM.yyyy HH:mm:ss")</time>
-                    }
-                    else { <span class="muted">ещё не было</span> }
-                </p>
-                @if (source.Detail is not null) { <p class="source-detail">@source.Detail</p> }
-            </article>
-        }
-    </div>
-</section>
+    </table>
+}
+<h2>Права</h2>
+@if (Model.View.Snapshot is { Privileges: not null, PrivilegesReadAt: { } readAt })
+{
+    <p>SUPERUSER: @Model.SuperuserCount, чувствительных таблиц: @Model.SensitiveTableCount</p>
+    <p class="muted">снимок прав @readAt.ToString("dd.MM HH:mm") <a href="/Privileges">Права</a></p>
+    @if (Model.View.Snapshot.PrivilegesProblem is { } problem)
+    {
+        <p class="status-detail">@problem</p>
+    }
+    else if (snapshotStale)
+    {
+        <p class="muted">снимок прав устарел</p>
+    }
+}
+else
+{
+    <p class="muted">снимок прав ещё не получен, <a href="/Privileges">Права</a></p>
+}
+@if (Model.HasSavedHistory && Model.Dashboard is { } overviewDashboard)
+{
+    <h2>Последние предупреждения</h2>
+    @if (overviewDashboard.RecentWarnings.Count == 0)
+    {
+        <p class="muted">предупреждния нет</p>
+    }
+    else
+    {
+        <table>
+            <tr><th>Время</th><th>Правило</th><th>Роль</th><th>Объект/источник</th><th></th></tr>
+            @foreach (var warning in overviewDashboard.RecentWarnings)
+            {
+                var item = warning.Event;
+                <tr>
+                    <td>@item.OccurredAt.ToString("dd.MM HH:mm:ss")</td>
+                    <td>@IndexModel.RuleLabel(warning.Rule)</td>
+                    <td>@(item.Role ?? "неизвестна")</td>
+                    <td>@(item.ObjectName is { } name ? name : item.Client?.ToString() ?? "не указан")</td>
+                    <td><a asp-page="/History" asp-route-id="@item.Id" asp-route-warning="@warning.Rule">открыть</a></td>
+                </tr>
+            }
+        </table>
+        <p><a href="/Warnings">Все предупреждения</a></p>
+    }
+}

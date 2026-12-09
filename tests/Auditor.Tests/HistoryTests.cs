@@ -141,7 +141,7 @@ public sealed class HistoryTests : IDisposable
         var store = Store;
         var now = Now;
         var logs = new Logs([Entry(Now - 3, 1)]) { StallOnce = true };
-        var poller = new HistoryPoller(logs, store, "scope", "demo", Window, () => now, new AuditRules(null));
+        var poller = new HistoryPoller(logs, store, "scope", "demo", Window, () => now, Rules(), NoSensitiveObjects);
         var blocked = await poller.RunOnceAsync(None, TimeSpan.FromMilliseconds(30));
         Assert.Equal("incomplete", blocked.Status);
         Assert.False(blocked.ReadSucceeded);
@@ -162,8 +162,8 @@ public sealed class HistoryTests : IDisposable
         var poller = Poll(store, new LokiClient(http, "fixture"));
         var blocked = await poller.RunOnceAsync(None);
         Assert.Equal("incomplete", blocked.Status);
-        Assert.Contains("исчерпан лимит времени чтения. Позиция чтения не изменена.", blocked.Detail);
-        Assert.Contains("меньшее окно", blocked.Detail);
+        Assert.Contains("исчерпан лимит времени чтения, позиция чтения не изменена", blocked.Detail);
+        Assert.Contains("меньшим окном", blocked.Detail);
         Assert.Equal(Now - 8, await store.ReadCursorAsync("scope", None));
         Assert.True((await poller.RunOnceAsync(None)).CatchingUp);
         Assert.Equal(Now - 4, await store.ReadCursorAsync("scope", None));
@@ -233,7 +233,8 @@ public sealed class HistoryTests : IDisposable
         var store = Store;
         await store.SaveBatchAsync("scope", Now, [], None);
         var logs = new Logs([Entry(Now + 2, 1), Entry(Now + 3, 2), Entry(Now + 9, 3)]);
-        var poller = new HistoryPoller(logs, store, "scope", "demo", Window with { MaxQueries = 2 }, () => Now + 10, new AuditRules(null));
+        var poller = new HistoryPoller(logs, store, "scope", "demo", Window with { MaxQueries = 2 }, () => Now + 10,
+            Rules(), NoSensitiveObjects);
         var blocked = await poller.RunOnceAsync(None);
         Assert.Equal("incomplete", blocked.Status);
         Assert.Contains((Now + 4).ToString(), blocked.Detail);
@@ -261,6 +262,31 @@ public sealed class HistoryTests : IDisposable
         Assert.Equal("available", recovered.Status);
         Assert.Equal(Now + 5, await store.ReadCursorAsync("scope", None));
         Assert.Equal(4, (await store.ReadEventsAsync("scope", "demo", null, None)).Items.Count);
+    }
+
+    [Fact]
+    public async Task DisabledRuleSkipsNewEventsAndReEnablesWithoutRestart()
+    {
+        var store = Store;
+        var line = """{"dbname":"demo","message":"AUDIT: SESSION,1,1,WRITE,DELETE,TABLE,fixture.sample,DELETE FROM fixture.sample,<not logged>"}""";
+        // The first event sits outside the 2-second replay overlap so re-enabling cannot backfill its warning.
+        var logs = new Logs([Entry(Now - 3, 1) with { Line = line }, Entry(Now + 5, 2) with { Line = line }]);
+        var templates = RuleTemplates.Defaults([], DateTimeOffset.UtcNow);
+        var wideDeleteEnabled = false;
+        var now = Now;
+        var poller = new HistoryPoller(logs, store, "scope", "demo", Window, () => now,
+            _ => Task.FromResult<IReadOnlyList<RuleDefinition>>(templates
+                .Where(rule => rule.Active && (wideDeleteEnabled || rule.Id != AuditRules.WideDelete)).ToArray()),
+            NoSensitiveObjects);
+        await poller.RunOnceAsync(None);
+        Assert.Single((await store.ReadEventsAsync("scope", "demo", null, None)).Items);
+        Assert.Empty((await store.ReadWarningsAsync("scope", "demo", None)).Items);
+
+        wideDeleteEnabled = true;
+        now += 10;
+        await poller.RunOnceAsync(None);
+        Assert.Equal(2, (await store.ReadEventsAsync("scope", "demo", null, None)).Items.Count);
+        Assert.Equal("wide-delete", Assert.Single((await store.ReadWarningsAsync("scope", "demo", None)).Items).Rule);
     }
 
     [Fact]
@@ -307,7 +333,15 @@ public sealed class HistoryTests : IDisposable
     }
 
     private static HistoryPoller Poll(AuditStore store, ILogSource logs, string scope = "scope", long now = Now) =>
-        new(logs, store, scope, "demo", Window, () => now, new AuditRules(null));
+        new(logs, store, scope, "demo", Window, () => now, Rules(), NoSensitiveObjects);
+
+    private static Func<CancellationToken, Task<IReadOnlyList<RuleDefinition>>> Rules(IReadOnlyList<RuleDefinition>? rules = null) =>
+        _ => Task.FromResult(rules ?? ActiveTemplates());
+
+    private static IReadOnlyList<RuleDefinition> ActiveTemplates() =>
+        RuleTemplates.Defaults([], DateTimeOffset.UtcNow).Where(rule => rule.Active).ToArray();
+
+    private static IReadOnlySet<string> NoSensitiveObjects { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     private static LogEntry Entry(long timestamp, int line, string database = "demo") => new(timestamp, new Dictionary<string, string>(),
         $$"""{"timestamp":"2026-12-07 12:00:00.123 UTC","session_start":"2026-12-07 12:00:00 UTC","session_id":"6b16.1","line_num":{{line}},"user":"observer","dbname":"{{database}}","remote_host":"127.0.0.1","message":"connection authorized: user=observer database={{database}}"}""");

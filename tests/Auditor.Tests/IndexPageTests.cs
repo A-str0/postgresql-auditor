@@ -18,7 +18,7 @@ public sealed class IndexPageTests
         using var temp = new TemporaryStore();
         var (options, state, profile) = await ActivateAsync();
         var ct = CancellationToken.None;
-        var rules = new AuditRules(options.TrustedAddresses);
+        var rules = new AuditRules(RuleConfiguration.FromConfigured(options.TrustedAddresses));
         var now = DateTimeOffset.UtcNow;
         var recent = Ns(now.AddMinutes(-2));
         var older = Ns(now.AddHours(-2));
@@ -40,25 +40,146 @@ public sealed class IndexPageTests
         await WithPagesAsync(options, state, temp.Store, async page =>
         {
             var overview = await page("/");
-            var navigation = Regex.Match(overview, "aria-label=\"Основные разделы\">(.*?)</nav>", RegexOptions.Singleline).Groups[1].Value;
-            Assert.Equal(new[] { "Обзор", "Предупреждения", "Активность", "Доступы" },
-                Regex.Matches(navigation, "<a[^>]*>([^<]+)</a>").Select(link => link.Groups[1].Value));
-            Assert.DoesNotContain("<figure", overview);
-            Assert.DoesNotContain("Топ DDL/DML", overview);
-            Assert.DoesNotContain("Недавние предупреждения", overview);
+            var navigation = overview.Split("<nav", 2)[1].Split("</nav", 2)[0];
+            Assert.Equal(new[] { "/", "/Warnings", "/WarningTrend", "/DdlRanking", "/Sessions", "/Privileges", "/History", "/Rules", "/Settings" },
+                Regex.Matches(navigation, "<a href=\"([^\"]+)\"[^>]*>").Select(link => link.Groups[1].Value));
+            Assert.Contains("снимок сеансов ещё не получен", overview);
+            Assert.Contains("снимок прав ещё не получен", overview);
             Assert.Contains("href=\"/Settings\"", overview);
+            foreach (var label in new[] { "Успешные подключения", "Завершения сеансов", "Ошибки входа",
+                "Записи pgAudit", "SQL-события с предупреждениями" })
+                Assert.Contains($"<div class=\"card-label\">{label}</div>", overview);
+            Assert.Contains("<div class=\"card-value\">1</div><div class=\"card-label\">SQL-события с предупреждениями</div>", overview);
+            Assert.Equal(12, Regex.Matches(overview, "<tr><td>[0-9]{2}\\.[0-9]{2} [0-9]{2}:[0-9]{2}</td>").Count);
+            Assert.Equal(12, Regex.Matches(overview, "<rect class=\"chart-bar\"").Count);
+            Assert.Equal(4, Regex.Matches(overview, "<line class=\"chart-grid\"").Count);
+            Assert.DoesNotContain("макс:", overview);
             Assert.Contains("href=\"/WarningTrend\"", await page("/Warnings"));
 
-            foreach (var (range, count, bars) in new[] { ("1h", 1, 1), ("6h", 2, 2) })
+            foreach (var (range, warnings, statements, suspicious, wideDeletes) in new[] { ("1h", 3, 2, 1, 0), ("6h", 4, 3, 2, 1) })
             {
                 var html = await page($"/WarningTrend?range={range}");
-                var chart = Assert.Single(Regex.Matches(html, "<figure[^>]*>.*?</figure>", RegexOptions.Singleline),
-                    figure => figure.Value.Contains("Подозрительные SQL-события")).Value;
-                Assert.Contains($"data-count=\"{count}\"", chart);
-                Assert.Contains("role=\"img\"", chart);
-                Assert.Equal(bars, Regex.Matches(chart, "<rect ").Count);
-                Assert.Contains("<th scope=\"col\">Подозрительные SQL-события</th>", html);
+                Assert.Contains($"Предупреждений за период: {warnings}", html);
+                Assert.Contains("<th>Интервал (UTC)</th>", html);
+                Assert.Contains("<th class=\"num\">Подключения</th>", html);
+                Assert.Contains("<th class=\"num\">Записи pgAudit</th>", html);
+                Assert.Equal(12, Regex.Matches(html, "<tr><td>[0-9]{2}\\.[0-9]{2} [0-9]{2}:[0-9]{2}</td>").Count);
+                Assert.Equal(12, Regex.Matches(html, "<rect class=\"chart-bar\"").Count);
+                Assert.Equal(4, Regex.Matches(html, "<line class=\"chart-grid\"").Count);
+                Assert.Contains("<text class=\"chart-value\"", html);
+                Assert.Equal(5, Regex.Matches(html, "<text class=\"chart-label\"").Count);
+                Assert.Contains($"<tr><td>Всего</td><td class=\"num\">0</td><td class=\"num\">0</td><td class=\"num\">1</td>" +
+                    $"<td class=\"num\">{statements}</td><td class=\"num\">{suspicious}</td></tr>", html);
+                Assert.Contains("<h2>Сводка по правилам</h2>", html);
+                Assert.Contains("<tr><td>Нет в списке доверенных IP</td><td class=\"num\">1</td></tr>", html);
+                Assert.Contains($"<tr><td>DELETE без WHERE</td><td class=\"num\">{wideDeletes}</td></tr>", html);
+                Assert.Contains("<tr><td>UPDATE без WHERE</td><td class=\"num\">0</td></tr>", html);
             }
+        });
+    }
+
+    [Fact]
+    public async Task OverviewShowsDistinctPeriodStatesAndLinksRecentWarningsToTheirEvents()
+    {
+        using var temp = new TemporaryStore();
+        var (options, state, profile) = await ActivateAsync();
+        var scope = options.Loki!.HistoryKey(profile);
+        var now = Ns(DateTimeOffset.UtcNow);
+
+        await WithPagesAsync(options, new ProfileState((_, _) => Task.CompletedTask), temp.Store, async page =>
+            Assert.Contains("нет активного профиля", await page("/")));
+        await WithPagesAsync(options, state, new AuditStore(Path.GetTempPath()), async page =>
+        {
+            var broken = await page("/");
+            Assert.Contains("локальная база недоступна", broken);
+            Assert.DoesNotContain("События за период", broken);
+        });
+        await WithPagesAsync(options, state, temp.Store, async page =>
+        {
+            var unconfirmed = await page("/");
+            Assert.Contains("сохранённых данных за период нет", unconfirmed);
+            Assert.DoesNotContain("События за период", unconfirmed);
+
+            var record = new AuditEvent(1.ToString("X64"), now - 1, AuditEventKind.Statement, "observer", "demo",
+                IPAddress.Parse("198.51.100.7"), null, "DROP TABLE", null, null);
+            await temp.Store.SaveBatchAsync(scope, now, [new(record, [new(AuditRules.DropOrTruncate, "Зарегистрировано действие DROP или TRUNCATE; результат и коммит не подтверждены.")])], default);
+            RoleSnapshot observer = new(7, "observer", false, true, false, false, true, false, false, -1);
+            var admin = observer with { Oid = 9, Name = "catalog-admin", Superuser = true };
+            state.PublishPostgres(state.Current.Lease!, new([], new(true)
+                { AuditSettingsObserved = true, LogStatementObserved = "mod" }, DateTimeOffset.UtcNow)
+            {
+                Privileges = new([observer, admin], [], [], []),
+                PrivilegesReadAt = DateTimeOffset.UtcNow
+            });
+
+            var populated = await page("/");
+            Assert.Contains("События за период", populated);
+            Assert.Contains("<div class=\"card-value\">0</div><div class=\"card-label\">Сеансы сейчас</div>", populated);
+            Assert.Contains("SUPERUSER: 1, чувствительных таблиц: 1", populated);
+            Assert.Contains("log_statement=mod", populated);
+            Assert.Contains("снимок прав", populated);
+            var warningLink = Regex.Match(populated, "href=\"(/History\\?id=[0-9A-F]{64}&warning=[^\"]+)\"").Groups[1].Value;
+            Assert.Contains(AuditRules.DropOrTruncate, warningLink);
+            var detail = await page(warningLink);
+            Assert.Contains("Причина предупреждения", detail);
+            Assert.Contains("результат и коммит не подтверждены", detail);
+
+            state.PublishLoki(state.Current.Lease!, "unavailable");
+            var outage = await page("/");
+            Assert.Contains("данные из базы", outage);
+            Assert.Contains("События за период", outage);
+            state.PublishPostgres(state.Current.Lease!, null);
+            var postgresDown = await page("/");
+            Assert.Contains("PostgreSQL недоступен, показан последний снимок", postgresDown);
+        });
+    }
+
+    [Fact]
+    public async Task RulesPagesListTemplatesAndRejectInvalidDrafts()
+    {
+        using var temp = new TemporaryStore();
+        var (options, state, _) = await ActivateAsync();
+        await temp.Store.SeedDefaultRulesAsync(
+            RuleTemplates.Defaults([IPAddress.Parse(options.TrustedAddresses!)], DateTimeOffset.UtcNow), default);
+        await WithSiteAsync(options, state, temp.Store, async (client, post) =>
+        {
+            var list = WebUtility.HtmlDecode(await client.GetStringAsync("/Rules"));
+            foreach (var code in new[] { AuditRules.UnknownAddress, AuditRules.DropOrTruncate,
+                AuditRules.RoleOrPrivilegeChange, AuditRules.WideUpdate, AuditRules.WideDelete })
+                Assert.Contains(code, list);
+            Assert.Contains("настройки правил", WebUtility.HtmlDecode(await client.GetStringAsync("/Warnings")));
+
+            var editor = WebUtility.HtmlDecode(await client.GetStringAsync("/Rules/Edit?id=" + AuditRules.WideUpdate));
+            Assert.Contains("Изменить правило", editor);
+            Assert.Contains("UPDATE без WHERE", editor);
+
+            // An invalid CIDR is rejected inline and nothing is stored.
+            var invalid = await post("/Rules/Edit",
+            [
+                new KeyValuePair<string, string>("action", "save"), new("id", ""), new("version", "0"),
+                new("name", "Проверка"), new("description", ""), new("severity", "low"),
+                new("active", "false"), new("mode", "and"), new("checkPeriod", "24h"),
+                new("field[0]", "ClientIp"), new("op[0]", "InCidr"), new("value[0]", "192.0.2.1/99"),
+            ]);
+            Assert.Contains("некорректный CIDR", invalid);
+            Assert.DoesNotContain("правило с таким идентификатором", invalid);
+            Assert.Equal(5, (await temp.Store.LoadRulesAsync(default)).Count);
+
+            var saved = await post("/Rules/Edit",
+            [
+                new KeyValuePair<string, string>("action", "save"), new("id", ""), new("version", "0"),
+                new("name", "Широкие изменения"), new("description", ""), new("severity", "high"),
+                new("active", "false"), new("mode", "and"), new("checkPeriod", "24h"),
+                new("field[0]", "AffectedRows"), new("op[0]", "Greater"), new("value[0]", "500"),
+            ]);
+            Assert.Contains("/Rules", saved);
+            var rules = await temp.Store.LoadRulesAsync(default);
+            Assert.Equal(6, rules.Count);
+            var created = rules.Single(rule => rule.Name == "Широкие изменения");
+            Assert.Equal("high", created.Severity);
+            Assert.False(created.Active);
+            Assert.Equal(1, created.Version);
+            Assert.Equal(RuleOperator.Greater, Assert.Single(created.Conditions).Operator);
         });
     }
 
@@ -100,7 +221,7 @@ public sealed class IndexPageTests
                 Row(59, end, "end-excluded")], default);
             var first = await page(combined);
             Assert.Contains("rank-1", first);
-            var next = Assert.Single(Regex.Matches(first, "<a [^>]+rel=\"next\"[^>]*>")).Value;
+            var next = Assert.Single(Regex.Matches(first, "<a [^>]+>дальше</a>")).Value;
             var href = Regex.Match(next, "href=\"([^\"]+)\"").Groups[1].Value;
             Assert.Equal("2", Query(href)["p"]);
             foreach (var (key, value) in context) Assert.Equal(value, Query(href)[key]);
@@ -108,7 +229,7 @@ public sealed class IndexPageTests
             Assert.Contains("write-only", second);
             Assert.Contains("start-included", second);
             Assert.DoesNotContain("excluded", first + second);
-            var previous = Assert.Single(Regex.Matches(second, "<a [^>]+rel=\"prev\"[^>]*>")).Value;
+            var previous = Assert.Single(Regex.Matches(second, "<a [^>]+>назад</a>")).Value;
             var previousQuery = Query(Regex.Match(previous, "href=\"([^\"]+)\"").Groups[1].Value);
             Assert.Equal("1", previousQuery["p"]);
             foreach (var (key, value) in context) Assert.Equal(value, previousQuery[key]);
@@ -140,7 +261,7 @@ public sealed class IndexPageTests
             var stale = await page(oldLink);
             Assert.DoesNotContain("other-database-event", stale);
             Assert.DoesNotContain("original-database-event", stale);
-            Assert.Contains("Ссылка из рейтинга не соответствует активной истории Loki", stale);
+            Assert.Contains("ссылка из рейтинга не соответствует", stale);
             var newLink = Assert.Single(RankingLinks(await page("/DdlRanking")), link => Query(link)["class"] == "DDL");
             Assert.NotEqual(Query(oldLink)["historyScope"], Query(newLink)["historyScope"]);
             Assert.Contains("other-database-event", await page(newLink));
@@ -168,13 +289,13 @@ public sealed class IndexPageTests
                 "/History?role=observer" })
             {
                 var html = await page(invalidScope);
-                Assert.Contains("Ссылка из рейтинга не соответствует активной истории Loki", html);
+                Assert.Contains("ссылка из рейтинга не соответствует", html);
                 Assert.DoesNotContain("test-ddl-event", html);
             }
             foreach (var invalidFilter in new[] { $"/History?historyScope={scope}", link + "&id=" + id, link + "&class=WRITE" })
             {
                 var html = await page(invalidFilter);
-                Assert.Contains("Некорректный фильтр DDL/DML", html);
+                Assert.Contains("некорректный фильтр DDL/DML", html);
                 Assert.DoesNotContain("test-ddl-event", html);
             }
         });
@@ -196,34 +317,33 @@ public sealed class IndexPageTests
         await WithPagesAsync(options, state, temp.Store, async page =>
         {
             var overview = await page("/Privileges");
-            Assert.True(overview.IndexOf("id=\"sensitive\"", StringComparison.Ordinal) < overview.IndexOf("Перейти к разделу", StringComparison.Ordinal));
-            Assert.Contains("SUPERUSER в кластере:</strong> catalog-admin", overview);
+            Assert.Contains("SUPERUSER: catalog-admin", overview);
             Assert.DoesNotContain("Права и источники</th>", overview);
             var tableLink = Assert.Single(Regex.Matches(overview, "href=\"([^\"]+)\">public.sensitive-records</a>"));
             var selectedTable = await page(tableLink.Groups[1].Value);
             Assert.Contains("Права и источники</th>", selectedTable);
-            Assert.Contains("<strong>SELECT</strong>: напрямую", selectedTable);
-            Assert.Contains("href=\"/Privileges?role=7#object-acl\">observer</a>", selectedTable);
-            var selectedRole = await page("/Privileges?role=7#object-acl");
+            Assert.Contains("SELECT: напрямую", selectedTable);
+            Assert.Contains("href=\"/Privileges?role=7\">observer</a>", selectedTable);
+            var selectedRole = await page("/Privileges?role=7");
             Assert.Contains("Права роли observer и их источники", selectedRole);
             Assert.Contains("напрямую", selectedRole);
             foreach (var invalid in new[] { "444", "bad" })
             {
-                var invalidRole = await page($"/Privileges?role={invalid}#object-acl");
-                Assert.Contains("Указанная роль не найдена", invalidRole);
+                var invalidRole = await page($"/Privileges?role={invalid}");
+                Assert.Contains("указанная роль не найдена", invalidRole);
                 Assert.DoesNotContain("Права роли observer и их источники", invalidRole);
             }
-            Assert.Contains("Указанная таблица не настроена", await page("/Privileges?schema=public&table=SENSITIVE-RECORDS"));
+            Assert.Contains("указанная таблица не настроена", await page("/Privileges?schema=public&table=SENSITIVE-RECORDS"));
             state.PublishPostgres(lease, null);
             var stale = await page("/Privileges?role=7");
-            Assert.Contains("Снимок устарел", stale);
+            Assert.Contains("снимок устарел", stale);
             Assert.Contains("Права роли observer и их источники", stale);
         });
     }
 
     [Theory]
-    [InlineData("/WarningTrend", "Нет сохранённых SQL-событий", "data-count=\"1\"")]
-    [InlineData("/DdlRanking", "Нет подходящих сохранённых записей", "class=ddl-dml")]
+    [InlineData("/WarningTrend", "сохранённых SQL-событий", "Предупреждений за период: 1")]
+    [InlineData("/DdlRanking", "подходящих записей нет", "class=ddl-dml")]
     public async Task AnalyticsDistinguishEmptyUnconfirmedUnavailableAndStoreFailure(string route, string empty, string saved)
     {
         using var temp = new TemporaryStore();
@@ -232,38 +352,36 @@ public sealed class IndexPageTests
         var cursor = DateTimeOffset.UtcNow;
         var now = Ns(cursor);
         await WithPagesAsync(options, new ProfileState((_, _) => Task.CompletedTask), temp.Store, async page =>
-            Assert.Contains("Нет активного профиля", await page(route)));
+            Assert.Contains("нет активного профиля", await page(route)));
         await WithPagesAsync(options, state, new AuditStore(Path.GetTempPath()), async page =>
         {
             var broken = await page(route);
-            Assert.Contains("Локальное хранилище недоступно", broken);
+            Assert.Contains("локальная база недоступна", broken);
             Assert.DoesNotContain(empty, broken);
         });
         await WithPagesAsync(options, state, temp.Store, async page =>
         {
             var unconfirmed = await page(route);
-            Assert.Contains("История ещё не подтверждена", unconfirmed);
-            Assert.DoesNotContain("Позиция чтения Loki:", unconfirmed);
+            Assert.Contains("сохранённых данных за период нет", unconfirmed);
+            Assert.DoesNotContain("Позиция чтения Loki: ", unconfirmed);
             await temp.Store.SaveBatchAsync(scope, now, [], default);
             var freshButEmpty = await page($"{route}?range=24h");
             Assert.Contains(empty, freshButEmpty);
-            Assert.Contains($"Позиция чтения Loki: <time datetime=\"{cursor:O}\">", freshButEmpty);
-            Assert.Contains("Ноль сохранённых записей не доказывает отсутствие активности.", freshButEmpty);
-            Assert.Contains("Позиция чтения Loki не гарантирует полноту данных за выбранный период.", freshButEmpty);
+            Assert.Contains($"Позиция чтения Loki: {cursor:O}", freshButEmpty);
             var record = new AuditEvent(1.ToString("X64"), now - 1, AuditEventKind.Statement, "observer", "demo", null,
                 null, null, null, null) { PgAuditClass = "DDL" };
             await temp.Store.SaveBatchAsync(scope, now, [new(record, [new(AuditRules.DropOrTruncate, "test warning")])], default);
-            state.PublishLoki(state.Current.Lease!, "incomplete", "Неполное тестовое окно.");
+            state.PublishLoki(state.Current.Lease!, "incomplete", "неполное тестовое окно");
             var incomplete = await page(route);
-            Assert.Contains("Неполное тестовое окно.", incomplete);
+            Assert.Contains("неполное тестовое окно", incomplete);
             Assert.Contains(saved, incomplete);
             state.PublishLoki(state.Current.Lease!, "unavailable");
             var unavailable = await page(route);
-            Assert.Contains("Показаны только уже сохранённые данные.", unavailable);
+            Assert.Contains("данные из базы", unavailable);
             Assert.Contains(saved, unavailable);
             Assert.True(await state.TryActivateAsync(new("other.localhost", 5432, "demo", "observer", "synthetic"), default));
             var mismatch = await page(route);
-            Assert.Contains("не настроен соответствующий поток Loki", mismatch);
+            Assert.Contains("поток Loki для этого профиля не настроен", mismatch);
             Assert.DoesNotContain(saved, mismatch);
         });
     }
@@ -285,14 +403,14 @@ public sealed class IndexPageTests
         await WithPagesAsync(options, state, temp.Store, async page =>
         {
             var sessions = await page("/Sessions?scope=database&activity=active");
-            Assert.Contains("Снимок устарел", sessions);
+            Assert.Contains("снимок устарел", sessions);
             Assert.Contains("verified-app", sessions);
             Assert.Contains("unmatched-app", sessions);
             var link = Assert.Single(Regex.Matches(sessions, "href=\"(/History[?]session=[^\"]+)\"")).Groups[1].Value;
             Assert.EndsWith(key, link);
             var history = await page(link);
             Assert.Contains("verified-event", history);
-            Assert.Contains("application_name (недоверенная метка)", history);
+            Assert.Contains("<th>Приложение</th>", history);
         });
     }
 
@@ -334,9 +452,9 @@ public sealed class IndexPageTests
             await WithPagesAsync(options, state, temp.Store, async page =>
             {
                 var sessions = await page("/Sessions?scope=database");
-                Assert.Contains("Приложение (недоверенная метка)", sessions);
+                Assert.Contains("<th>Приложение</th>", sessions);
                 Assert.Contains($">{validLabel}</td>", sessions);
-                Assert.Contains($"class=\"num\">{invalid.ProcessID}</th>", sessions);
+                Assert.Contains($">{invalid.ProcessID}</td>", sessions);
                 Assert.DoesNotContain(invalidLabel, sessions);
             });
         }
@@ -376,7 +494,6 @@ public sealed class IndexPageTests
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(state);
         builder.Services.AddSingleton(store);
-        builder.Services.AddSingleton(new AuditRules(options.TrustedAddresses));
         builder.Services.AddRazorPages();
         await using var app = builder.Build();
         app.MapRazorPages();
@@ -384,6 +501,37 @@ public sealed class IndexPageTests
         using var client = new HttpClient { BaseAddress = new Uri(Assert.Single(app.Urls)) };
 
         await test(async route => WebUtility.HtmlDecode(await client.GetStringAsync(route, ct)));
+    }
+
+    private static async Task WithSiteAsync(AuditorOptions options, ProfileState state, AuditStore store,
+        Func<HttpClient, Func<string, IEnumerable<KeyValuePair<string, string>>, Task<string>>, Task> test)
+    {
+        var ct = CancellationToken.None;
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { ApplicationName = typeof(IndexModel).Assembly.FullName });
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton(state);
+        builder.Services.AddSingleton(store);
+        builder.Services.AddRazorPages();
+        await using var app = builder.Build();
+        app.MapRazorPages();
+        await app.StartAsync(ct);
+        using var client = new HttpClient(new HttpClientHandler { CookieContainer = new() })
+        { BaseAddress = new Uri(Assert.Single(app.Urls)) };
+
+        // Antiforgery-protected POST helper mirroring the browser form flow.
+        async Task<string> PostAsync(string route, IEnumerable<KeyValuePair<string, string>> fields)
+        {
+            var form = await client.GetStringAsync(route, ct);
+            var token = WebUtility.HtmlDecode(Regex.Match(form,
+                "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value);
+            Assert.NotEmpty(token);
+            using var content = new FormUrlEncodedContent(fields.Append(new KeyValuePair<string, string>("__RequestVerificationToken", token)));
+            using var response = await client.PostAsync(route, content, ct);
+            return WebUtility.HtmlDecode(await response.Content.ReadAsStringAsync(ct));
+        }
+
+        await test(client, PostAsync);
     }
 
     private static long Ns(DateTimeOffset time) => (time.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100;

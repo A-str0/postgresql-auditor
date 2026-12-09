@@ -1,0 +1,53 @@
+@startuml
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName DejaVu Sans
+skinparam defaultFontSize 13
+skinparam shadowing false
+hide circle
+title Модель хранения SQLite (AuditStore)
+
+entity "events" as events {
+  * id : TEXT PK
+  --
+  * source_key : TEXT
+  * time_ns : INTEGER
+  * kind : INTEGER
+  role : TEXT
+  * database_name : TEXT
+  client : TEXT
+  session_key : TEXT
+  application_name : TEXT
+  session_id : TEXT
+  command : TEXT
+  object_name : TEXT
+  classification : TEXT
+  pgaudit_class : TEXT
+}
+entity "warnings" as warnings {
+  * event_id : TEXT FK
+  * rule : TEXT
+  --
+  * reason : TEXT
+}
+entity "cursors" as cursors {
+  * source_key : TEXT PK
+  --
+  * next_ns : INTEGER
+}
+entity "history_coverage" as coverage {
+  * source_key : TEXT PK
+  --
+  * last_rejected_audit_ns : INTEGER
+}
+entity "rule_overrides" as overrides {
+  * rule_code : TEXT PK
+  --
+  * disabled : INTEGER
+}
+entity "app_settings" as settings {
+  * key : TEXT PK
+  --
+  * value : TEXT
+}
+warnings }o--|| events : "ON DELETE CASCADE"
+@enduml

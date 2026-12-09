@@ -1,57 +1,46 @@
-@{
-    var current = ViewContext.RouteData.Values["page"] as string;
-    var section = current switch
-    {
-        "/WarningTrend" => "/Warnings",
-        "/History" when ViewData["WarningContext"] is true => "/Warnings",
-        "/History" or "/DdlRanking" => "/Sessions",
-        _ => current
-    };
-    (string Path, string Label)[] links = [("/Index", "Обзор"), ("/Warnings", "Предупреждения"), ("/Sessions", "Активность"), ("/Privileges", "Доступы")];
-    (string Path, string Label)[] sectionLinks = section switch
-    {
-        "/Warnings" => [("/Warnings", "Список предупреждений"), ("/WarningTrend", "Динамика SQL")],
-        "/Sessions" => [("/Sessions", "Сеансы"), ("/History", "История"), ("/DdlRanking", "Топ DDL/DML")],
-        _ => []
-    };
-}
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>@ViewData["Title"] — PostgreSQL Auditor</title>
-    <link rel="stylesheet" href="~/site.css" asp-append-version="true">
+    <title>@ViewData["Title"] — Auditor</title>
+    <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<a class="skip-link" href="#main-content">К содержанию</a>
-<header class="site-header">
-    <div class="header-inner">
-        <a class="brand" asp-page="/Index">PostgreSQL Auditor</a>
-        <nav class="site-nav" aria-label="Основные разделы">
-            <ul class="site-menu">
-            @foreach (var (path, label) in links)
-            {
-                <li><a asp-page="@path" aria-current="@(current == path ? "page" : section == path ? "location" : null)">@label</a></li>
-            }
-            </ul>
-        </nav>
-    </div>
-</header>
-<main id="main-content" tabindex="-1" class="page-shell">
-    @if (sectionLinks.Length > 0)
+<div class="container">
+@{
+    var currentPath = Context.Request.Path;
+    var navigation = new (string Href, string Label)[]
     {
-        <nav class="section-nav" aria-label="@(section == "/Warnings" ? "Представления предупреждений" : "Представления активности")">
-            <ul class="site-menu">
-                @foreach (var (path, label) in sectionLinks)
-                {
-                    <li><a asp-page="@path" aria-current="@(current == path ? "page" : null)">@label</a></li>
-                }
-            </ul>
-        </nav>
-    }
-    @RenderBody()
+        ("/", "Обзор"),
+        ("/Warnings", "Предупреждения"),
+        ("/WarningTrend", "Динамика"),
+        ("/DdlRanking", "Топ DDL"),
+        ("/Sessions", "Сеансы"),
+        ("/Privileges", "Права"),
+        ("/History", "История"),
+        ("/Rules", "Правила"),
+        ("/Settings", "Настройки")
+    };
+}
+<header class="site-header">
+    <p class="site-title">Auditor</p>
+    <nav class="site-nav">
+        @foreach (var item in navigation)
+        {
+            <a href="@item.Href" class="@(currentPath == item.Href ? "active" : null)">@item.Label</a>
+        }
+        @if (User.Identity?.IsAuthenticated == true)
+        {
+            <form method="post" asp-page="/Logout" class="logout-form">
+                <button type="submit">выйти (@User.Identity.Name)</button>
+            </form>
+        }
+    </nav>
+</header>
+<main>
+@RenderBody()
 </main>
-<footer class="site-footer"><div>Только наблюдение · время в UTC</div></footer>
+</div>
 </body>
 </html>

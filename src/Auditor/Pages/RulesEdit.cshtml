@@ -1,0 +1,110 @@
+@page "/Rules/Edit"
+@model RulesEditModel
+@{ ViewData["Title"] = Model.Existing ? "Изменить правило" : "Правило"; }
+<h1>@(Model.Existing ? "Изменить правило" : Model.RuleId is null ? "Новое правило" : "Копия правила")</h1>
+@if (Model.Error is not null) { <p class="message message-error">@Model.Error</p> }
+@if (Model.SavedNotice is not null) { <p class="message message-ok">@Model.SavedNotice</p> }
+<form method="post">
+    <input type="hidden" name="id" value="@Model.RuleId">
+    <input type="hidden" name="version" value="@Model.Version">
+    <p>Название: <input type="text" name="name" value="@Model.Name" maxlength="120"></p>
+    <p>Описание: <input type="text" name="description" value="@Model.Description" maxlength="1000"></p>
+    <p>Критичность: <select name="severity">
+        <option value="low" selected="@(Model.Severity == "low")">низкая</option>
+        <option value="medium" selected="@(Model.Severity == "medium")">средняя</option>
+        <option value="high" selected="@(Model.Severity == "high")">высокая</option>
+    </select>
+    Объединение условий: <select name="mode">
+        <option value="and" selected="@(Model.Mode == "and")">все условия</option>
+        <option value="or" selected="@(Model.Mode == "or")">любое условие</option>
+    </select>
+    Активно: <input type="checkbox" name="active" value="true" checked="@(Model.Active ? "checked" : null)">
+    В архив: <input type="checkbox" name="archived" value="true" checked="@(Model.Archived ? "checked" : null)"></p>
+
+    <h2>Условия</h2>
+    <table>
+        <tr><th>Поле</th><th>Оператор</th><th>Значение</th><th></th></tr>
+        @for (var i = 0; i < Model.Rows.Count; i++)
+        {
+            var row = Model.Rows[i];
+            <tr>
+                <td>
+                    <select name="field[@i]">
+                        @foreach (var field in Enum.GetValues<RuleField>())
+                        {
+                            <option value="@field" selected="@(row.Field == field)">@RulesEditModel.FieldLabel(field)</option>
+                        }
+                    </select>
+                </td>
+                <td>
+                    <select name="op[@i]">
+                        @foreach (var op in RulesEditModel.AllowedOperators(row.Field))
+                        {
+                            <option value="@op" selected="@(row.Operator == op)">@RulesEditModel.OperatorLabel(op)</option>
+                        }
+                    </select>
+                </td>
+                <td>
+                    @if (RulesEditModel.IsBoolField(row.Field))
+                    {
+                        <select name="value[@i]">
+                            <option value="true" selected="@(row.Value == "true")">да</option>
+                            <option value="false" selected="@(row.Value == "false")">нет</option>
+                        </select>
+                    }
+                    else if (RulesEditModel.IsIntField(row.Field))
+                    {
+                        <input type="number" name="value[@i]" value="@row.Value">
+                    }
+                    else
+                    {
+                        <input type="text" name="value[@i]" value="@row.Value" maxlength="512"
+                               placeholder="@(row.Field == RuleField.ClientIp && row.Operator != RuleOperator.Equals ? "через запятую, CIDR как 192.0.2.0/24" : row.Operator == RuleOperator.InList ? "значения через запятую" : "")">
+                    }
+                </td>
+                <td><button type="submit" name="action" value="remove:@i">удалить</button></td>
+            </tr>
+        }
+    </table>
+    <p>
+        <button type="submit" name="action" value="add">добавить условие</button>
+        <button type="submit" name="action" value="save" class="primary">Сохранить</button>
+        <button type="submit" name="action" value="check">Проверить на истории</button>
+        период проверки: <select name="checkPeriod">
+            <option value="1h" selected="@(Model.CheckPeriod == "1h")">1 час</option>
+            <option value="6h" selected="@(Model.CheckPeriod == "6h")">6 часов</option>
+            <option value="24h" selected="@(Model.CheckPeriod == "24h")">24 часа</option>
+        </select>
+    </p>
+    <p class="muted">новые правила по умолчанию неактивны до явной активации, проверки не создают предупреждений</p>
+</form>
+@if (Model.Check is { } check)
+{
+    <h2>Проверка на истории</h2>
+    <p>окно @check.Start.ToString("dd.MM HH:mm") — @check.End.ToString("dd.MM HH:mm") UTC · проверено @check.Checked · совпало @check.Fired · не совпало @check.NotFired · не определено @check.Unknown</p>
+    if (check.Truncated)
+    {
+        <p class="message message-error">проверены только последние 10000 событий</p>
+    }
+    if (check.Examples.Count == 0)
+    {
+        <p>совпадений нет</p>
+    }
+    else
+    {
+        <p>событий в истории может не быть для полей, которые появились позже сохранённых записей (маскированный SQL, число строк)</p>
+        <table>
+            <tr><th>Время</th><th>Тип</th><th>Роль</th><th>Объект</th><th></th></tr>
+            @foreach (var example in check.Examples)
+            {
+                <tr>
+                    <td>@example.Event.OccurredAt.ToString("dd.MM HH:mm:ss")</td>
+                    <td>@example.Event.KindLabel</td>
+                    <td>@(example.Event.Role ?? "неизвестна")</td>
+                    <td>@(example.Event.ObjectName ?? "—")</td>
+                    <td><a href="/History?id=@example.Event.Id">открыть</a></td>
+                </tr>
+            }
+        </table>
+    }
+}

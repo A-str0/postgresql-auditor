@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace Auditor.Pages;
@@ -17,7 +18,8 @@ public sealed record WarningSearch(string? Query = null, string? Rule = null, st
 {
     public const int QueryLimit = 160;
 
-    public static bool IsRule(string? rule) => AuditRules.Catalog.Any(item => item.Code == rule);
+    public static bool IsRule(string? rule) =>
+        rule is { Length: > 0 and <= 64 } && !rule.Any(char.IsWhiteSpace) && !rule.Any(char.IsControl);
 
     public static WarningSearch Read(WarningQuery query, out string? error)
     {
@@ -26,18 +28,18 @@ public sealed record WarningSearch(string? Query = null, string? Rule = null, st
         var rule = IsRule(query.Rule) ? query.Rule : null;
         var hours = PeriodHours(query.Period);
         DateTimeOffset? until = null;
-        if (text?.Length > QueryLimit) error = $"Введите не более {QueryLimit} символов для поиска.";
-        else if (query.Rule is not null && rule is null) error = "Выберите известное правило.";
+        if (text?.Length > QueryLimit) error = $"введите не больше {QueryLimit} символов";
+        else if (query.Rule is not null && rule is null) error = "выберите известное правило";
         else if (hours > 0)
         {
             var end = DateTimeOffset.UtcNow;
             if ((query.Until is not null && !DateTimeOffset.TryParseExact(query.Until, "O", CultureInfo.InvariantCulture,
                     DateTimeStyles.None, out end)) || end < DateTimeOffset.UnixEpoch.AddHours(hours) ||
                 end.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks > long.MaxValue / 100)
-                error = "Укажите корректный период (UTC).";
+                error = "укажите корректный период";
             else until = end.ToUniversalTime();
         }
-        else if (query.Period is not (null or "all")) error = "Укажите корректный период (UTC).";
+        else if (query.Period is not (null or "all")) error = "укажите корректный период";
         return new(text is { Length: > 0 and <= QueryLimit } ? text : null, rule,
             until is null ? null : query.Period, until, Math.Max(1, query.P ?? 1));
     }
@@ -68,7 +70,8 @@ public sealed record WarningSearch(string? Query = null, string? Rule = null, st
     private static int PeriodHours(string? period) => period switch { "1h" => 1, "24h" => 24, "7d" => 168, _ => 0 };
 }
 
-public sealed class WarningsModel(ProfileState state, AuditorOptions options, AuditStore store, AuditRules rules) : PageModel
+[RequestSizeLimit(8192)]
+public sealed class WarningsModel(ProfileState state, AuditorOptions options, AuditStore store) : PageModel
 {
     public IReadOnlyList<AuditWarning> Warnings { get; private set; } = [];
     public SourceStatus? Source { get; private set; }
@@ -76,13 +79,13 @@ public sealed class WarningsModel(ProfileState state, AuditorOptions options, Au
     public string? Error { get; private set; }
     public WarningSearch Search { get; private set; } = new();
     public bool HasNext { get; private set; }
-    public bool AddressCheckEnabled => rules.AddressCheckEnabled;
-    public bool AddressConfigurationInvalid => rules.AddressConfigurationInvalid;
+    public IReadOnlyList<RuleDefinition> Rules { get; private set; } = [];
 
     public async Task OnGetAsync(WarningQuery filters, CancellationToken ct)
     {
         var view = state.Current;
         Source = view.Loki;
+        Rules = await SafeRulesAsync(ct);
         if (view.Lease is not { } lease || options.Loki is not { } loki || !loki.Matches(lease.Profile)) return;
         Database = lease.Profile.Database;
         Search = WarningSearch.Read(filters, out var error);
@@ -94,8 +97,17 @@ public sealed class WarningsModel(ProfileState state, AuditorOptions options, Au
             var current = state.Current;
             Source = current.Loki;
             if (lease == current.Lease) (Warnings, HasNext) = result;
-            else { Database = null; Error = "Профиль изменился. Обновите страницу."; }
+            else { Database = null; Error = "профиль изменился, обновите страницу"; }
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { Error = "Локальное хранилище недоступно."; }
+        catch (Exception) when (!ct.IsCancellationRequested) { Error = "локальная база недоступна"; }
+    }
+
+    public string RuleTitle(string ruleId) =>
+        Rules.FirstOrDefault(rule => rule.Id == ruleId)?.Name ?? ruleId;
+
+    private async Task<IReadOnlyList<RuleDefinition>> SafeRulesAsync(CancellationToken ct)
+    {
+        try { return await store.LoadRulesAsync(ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { Error = "локальная база недоступна"; return []; }
     }
 }

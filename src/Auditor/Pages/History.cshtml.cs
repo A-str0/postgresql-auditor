@@ -21,7 +21,6 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
     public bool IncludeRoutine { get; private set; }
     public WarningSearch? WarningReturn { get; private set; }
     public AuditWarning? SelectedWarning { get; private set; }
-    public string? RawLogExploreLink { get; private set; }
 
     public async Task OnGetAsync(string? id, string? session, int? kind, int? p, bool routine, string? warning,
         [Bind(Prefix = "warnings")] WarningQuery warnings, CancellationToken ct,
@@ -45,7 +44,7 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
         {
             if (scopes.Count != 1 || !string.Equals(scopes[0], scope, StringComparison.Ordinal))
             {
-                Error = "Ссылка из рейтинга не соответствует активной истории Loki. Откройте ссылку из текущего рейтинга DDL/DML.";
+                Error = "ссылка из рейтинга не соответствует текущей истории, откройте ссылку из рейтинга заново";
                 return;
             }
             var roleNames = query["role"];
@@ -55,7 +54,7 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
                 query["startNs"].Count != 1 || query["endNs"].Count != 1 ||
                 startNs is not { } start || endNs is not { } end || start >= end)
             {
-                Error = "Некорректный фильтр DDL/DML.";
+                Error = "некорректный фильтр DDL/DML";
                 return;
             }
             DdlFilter = new(new(roleName, auditClass, start, end), scope);
@@ -81,7 +80,6 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
                 (Events, HasNext) = result;
                 if (id is not null && Events.SingleOrDefault() is { } detail)
                 {
-                    RawLogExploreLink = options.RawLogExploreLink(loki, detail);
                     if (detail.Role is { } role && current.Snapshot is { Privileges: { } privileges } snapshot)
                     {
                         CurrentRole = privileges.Roles.FirstOrDefault(candidate => candidate.Name == role);
@@ -90,9 +88,9 @@ public sealed class HistoryModel(ProfileState state, AuditorOptions options, Aud
                     }
                 }
             }
-            else { Database = null; Error = "Профиль изменился. Обновите страницу."; }
+            else { Database = null; Error = "профиль изменился, обновите страницу"; }
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { Error = "Локальное хранилище недоступно."; }
+        catch (Exception) when (!ct.IsCancellationRequested) { Error = "локальная база недоступна"; }
     }
 
     private static bool IsKey(string key) => key.Length == 64 && key.All(char.IsAsciiHexDigit);
