@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, urlopen
+from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler
 
 COMPOSE = ["docker", "compose", "-f", "compose.demo.yml"]
 if os.getenv("DEMO_ISOLATED") == "1":
@@ -57,7 +57,7 @@ def wait_for(label, condition):
 
 
 def panel_login():
-    anonymous = urlopen(WEB + "/", timeout=8).read().decode()
+    anonymous = web("/")
     assert "Вход" in html.unescape(anonymous), "panel is not protected by a login page"
     form = web("/Login")
     token = html.unescape(re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', form).group(1))

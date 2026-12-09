@@ -27,6 +27,19 @@ bash demo/smoke.sh
 
 - [Auditor](http://127.0.0.1:18080/) — профиль запуска уже настроен на синтетическую БД.
 
+На работающем стенде можно отдельно проверить вход и выход из панели, источники прав на `fixture.sample`, предупреждения для `UPDATE` и события сеансов PostgreSQL:
+
+```bash
+python3 demo/smoke-checks.py all
+python3 demo/smoke-checks.py panel
+python3 demo/smoke-checks.py privileges
+python3 demo/smoke-checks.py warnings
+python3 demo/smoke-checks.py disconnect
+python3 demo/smoke-checks.py login-failure
+```
+
+Эти сценарии обходятся без перезапуска сервисов. Проверка предупреждений откатывает тестовую транзакцию, а её события остаются в истории аудита. При изменённых портах или имени пользователя панели передайте те же `DEMO_AUDITOR_PORT`, `DEMO_LOKI_PORT` и `DEMO_PANEL_USER`, что и при запуске Compose. Для изолированного стенда задайте `DEMO_ISOLATED=1`. Переменная `SMOKE_TIMEOUT` задаёт время ожидания каждой проверки в секундах.
+
 `bash demo/smoke.sh --full` работает только с одноразовым стендом: создаёт синтетические объекты и временно останавливает сервисы. Для проверок нужны Bash, curl и Python 3. Остановка: `docker compose -f compose.demo.yml down`; `down -v` также удаляет данные стенда.
 
 ## Подключение к своим источникам
