@@ -68,6 +68,7 @@ else
         <p class="status-detail">снимок сеансов ещё не получен</p>
     }
 </div>
+<partial name="_AuditPeriod" model="Model" />
 @if (Model.HasSavedHistory && Model.Dashboard is { } dashboard)
 {
     <h2>События за период</h2>
@@ -79,19 +80,19 @@ else
         <div class="card"><div class="card-value">@Model.TotalSuspiciousSqlEvents</div><div class="card-label">SQL-события с предупреждениями</div></div>
     </div>
 }
-<partial name="_AuditPeriod" model="Model" />
 @if (Model.HasSavedHistory && Model.Dashboard is { } trend)
 {
     <h2>Динамика SQL-событий с предупреждениями</h2>
     var chart = TrendChartModel.Create(trend.Buckets.Select(bucket => bucket.SuspiciousSqlEvents).ToArray(), Model.Window,
         "SQL-события с предупреждениями по интервалам");
+    var timeFormat = TrendChartModel.TimeLabelFormat(Model.Window);
     <partial name="_TrendChart" model="chart" />
     <table>
         <tr><th>Интервал (UTC)</th><th class="num">Подключения</th><th class="num">Завершения</th><th class="num">Ошибки входа</th><th class="num">Записи pgAudit</th><th class="num">С предупреждениями</th></tr>
         @for (var i = 0; i < trend.Buckets.Count; i++)
         {
             var bucket = trend.Buckets[i];
-            <tr><td>@Model.Window.BucketStart(i).ToString("dd.MM HH:mm")</td><td class="num">@bucket.Connections</td><td class="num">@bucket.Disconnections</td><td class="num">@bucket.LoginFailures</td><td class="num">@bucket.Statements</td><td class="num">@bucket.SuspiciousSqlEvents</td></tr>
+            <tr><td>@Model.Window.BucketStart(i).ToString(timeFormat)</td><td class="num">@bucket.Connections</td><td class="num">@bucket.Disconnections</td><td class="num">@bucket.LoginFailures</td><td class="num">@bucket.Statements</td><td class="num">@bucket.SuspiciousSqlEvents</td></tr>
         }
     </table>
 }
@@ -108,24 +109,6 @@ else
             </tr>
         }
     </table>
-}
-<h2>Права</h2>
-@if (Model.View.Snapshot is { Privileges: not null, PrivilegesReadAt: { } readAt })
-{
-    <p>SUPERUSER: @Model.SuperuserCount, чувствительных таблиц: @Model.SensitiveTableCount</p>
-    <p class="muted">снимок прав @readAt.ToString("dd.MM HH:mm") <a href="/Privileges">Права</a></p>
-    @if (Model.View.Snapshot.PrivilegesProblem is { } problem)
-    {
-        <p class="status-detail">@problem</p>
-    }
-    else if (snapshotStale)
-    {
-        <p class="muted">снимок прав устарел</p>
-    }
-}
-else
-{
-    <p class="muted">снимок прав ещё не получен, <a href="/Privileges">Права</a></p>
 }
 @if (Model.HasSavedHistory && Model.Dashboard is { } overviewDashboard)
 {

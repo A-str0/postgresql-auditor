@@ -44,7 +44,7 @@ public sealed class IndexPageTests
             Assert.Equal(new[] { "/", "/Warnings", "/WarningTrend", "/DdlRanking", "/Sessions", "/Privileges", "/History", "/Rules", "/Settings" },
                 Regex.Matches(navigation, "<a href=\"([^\"]+)\"[^>]*>").Select(link => link.Groups[1].Value));
             Assert.Contains("снимок сеансов ещё не получен", overview);
-            Assert.Contains("снимок прав ещё не получен", overview);
+            Assert.DoesNotContain("<h2>Права</h2>", overview);
             Assert.Contains("href=\"/Settings\"", overview);
             foreach (var label in new[] { "Успешные подключения", "Завершения сеансов", "Ошибки входа",
                 "Записи pgAudit", "SQL-события с предупреждениями" })
@@ -74,6 +74,51 @@ public sealed class IndexPageTests
                 Assert.Contains("<tr><td>Нет в списке доверенных IP</td><td class=\"num\">1</td></tr>", html);
                 Assert.Contains($"<tr><td>DELETE без WHERE</td><td class=\"num\">{wideDeletes}</td></tr>", html);
                 Assert.Contains("<tr><td>UPDATE без WHERE</td><td class=\"num\">0</td></tr>", html);
+            }
+        });
+    }
+
+    [Fact]
+    public async Task OverviewUsesCustomUtcBoundsForDashboardAndHistoryLinks()
+    {
+        using var temp = new TemporaryStore();
+        var (options, state, profile) = await ActivateAsync();
+        var start = new DateTimeOffset(2025, 1, 2, 10, 0, 0, TimeSpan.Zero);
+        var end = start.AddMinutes(1);
+        NormalizedAuditRecord Row(int id, long at, string name) =>
+            new(new(id.ToString("X64"), at, AuditEventKind.Statement, "observer", "demo", null, null,
+                "DROP TABLE", name, null) { PgAuditClass = "DDL" }, []);
+        await temp.Store.SaveBatchAsync(options.Loki!.HistoryKey(profile), Ns(end),
+            [Row(1, Ns(start) - 1, "before-period"), Row(2, Ns(start), "at-start"),
+             Row(3, Ns(end) - 1, "inside-period"), Row(4, Ns(end), "at-end")], default);
+
+        await WithPagesAsync(options, state, temp.Store, async page =>
+        {
+            const string from = "2025-01-02T10:00";
+            const string to = "2025-01-02T10:01";
+            var html = await page($"/?from={from}&to={to}");
+            Assert.Contains($"name=\"from\" type=\"datetime-local\" value=\"{from}\"", html);
+            Assert.Contains($"name=\"to\" type=\"datetime-local\" value=\"{to}\"", html);
+            Assert.Contains("<td>02.01 10:00:05</td>", html);
+            Assert.Contains("<div class=\"card-value\">2</div><div class=\"card-label\">Записи pgAudit</div>", html);
+            var link = Assert.Single(RankingLinks(html));
+            Assert.Equal(Ns(start).ToString(), Query(link)["startNs"]);
+            Assert.Equal(Ns(end).ToString(), Query(link)["endNs"]);
+            var history = await page(link);
+            Assert.Contains("at-start", history);
+            Assert.Contains("inside-period", history);
+            Assert.DoesNotContain("before-period", history);
+            Assert.DoesNotContain("at-end", history);
+
+            foreach (var range in new[] { "1h", "6h", "24h" })
+                Assert.Contains($"href=\"?range={range}\" class=\"active\"", await page($"/?range={range}"));
+
+            foreach (var query in new[] { $"from={from}", $"from=bad&to={to}", $"from={to}&to={from}",
+                $"from={from}&to={from}", $"from={from}&to=9999-12-31T23:59", $"from={from}&from={from}&to={to}" })
+            {
+                var invalid = await page("/?" + query);
+                Assert.Contains("role=\"alert\"", invalid);
+                Assert.DoesNotContain("События за период", invalid);
             }
         });
     }
@@ -115,9 +160,11 @@ public sealed class IndexPageTests
             var populated = await page("/");
             Assert.Contains("События за период", populated);
             Assert.Contains("<div class=\"card-value\">0</div><div class=\"card-label\">Сеансы сейчас</div>", populated);
-            Assert.Contains("SUPERUSER: 1, чувствительных таблиц: 1", populated);
+            Assert.DoesNotContain("<h2>Права</h2>", populated);
             Assert.Contains("log_statement=mod", populated);
-            Assert.Contains("снимок прав", populated);
+            Assert.DoesNotContain("снимок прав", populated);
+            Assert.DoesNotContain("Позиция чтения Loki", populated);
+            Assert.DoesNotContain("<span class=\"muted\">база demo,", populated);
             var warningLink = Regex.Match(populated, "href=\"(/History\\?id=[0-9A-F]{64}&warning=[^\"]+)\"").Groups[1].Value;
             Assert.Contains(AuditRules.DropOrTruncate, warningLink);
             var detail = await page(warningLink);
@@ -367,7 +414,9 @@ public sealed class IndexPageTests
             await temp.Store.SaveBatchAsync(scope, now, [], default);
             var freshButEmpty = await page($"{route}?range=24h");
             Assert.Contains(empty, freshButEmpty);
-            Assert.Contains($"Позиция чтения Loki: {cursor:O}", freshButEmpty);
+            Assert.DoesNotContain("Позиция чтения Loki", freshButEmpty);
+            Assert.DoesNotContain("<span class=\"muted\">база demo,", freshButEmpty);
+            Assert.DoesNotContain("datetime-local", freshButEmpty);
             var record = new AuditEvent(1.ToString("X64"), now - 1, AuditEventKind.Statement, "observer", "demo", null,
                 null, null, null, null) { PgAuditClass = "DDL" };
             await temp.Store.SaveBatchAsync(scope, now, [new(record, [new(AuditRules.DropOrTruncate, "test warning")])], default);
