@@ -1,4 +1,5 @@
 using System.Net;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Auditor;
 using Auditor.Pages;
@@ -83,24 +84,28 @@ public sealed class IndexPageTests
     {
         using var temp = new TemporaryStore();
         var (options, state, profile) = await ActivateAsync();
-        var start = new DateTimeOffset(2025, 1, 2, 10, 0, 0, TimeSpan.Zero);
+        var start = new DateTimeOffset(DateTimeOffset.UtcNow.Date.AddDays(-2).AddHours(10), TimeSpan.Zero);
         var end = start.AddMinutes(1);
         NormalizedAuditRecord Row(int id, long at, string name) =>
             new(new(id.ToString("X64"), at, AuditEventKind.Statement, "observer", "demo", null, null,
-                "DROP TABLE", name, null) { PgAuditClass = "DDL" }, []);
+                "DROP TABLE", name, null) { PgAuditClass = "DDL" }, [new(AuditRules.DropOrTruncate, "test warning")]);
         await temp.Store.SaveBatchAsync(options.Loki!.HistoryKey(profile), Ns(end),
             [Row(1, Ns(start) - 1, "before-period"), Row(2, Ns(start), "at-start"),
              Row(3, Ns(end) - 1, "inside-period"), Row(4, Ns(end), "at-end")], default);
 
         await WithPagesAsync(options, state, temp.Store, async page =>
         {
-            const string from = "2025-01-02T10:00";
-            const string to = "2025-01-02T10:01";
+            var from = start.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture);
+            var to = end.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture);
             var html = await page($"/?from={from}&to={to}");
             Assert.Contains($"name=\"from\" type=\"datetime-local\" value=\"{from}\"", html);
             Assert.Contains($"name=\"to\" type=\"datetime-local\" value=\"{to}\"", html);
-            Assert.Contains("<td>02.01 10:00:05</td>", html);
+            Assert.Contains($"<td>{start:dd.MM} 10:00:05</td>", html);
             Assert.Contains("<div class=\"card-value\">2</div><div class=\"card-label\">Записи pgAudit</div>", html);
+            Assert.Contains("at-start", html);
+            Assert.Contains("inside-period", html);
+            Assert.DoesNotContain("before-period", html);
+            Assert.DoesNotContain("at-end", html);
             var link = Assert.Single(RankingLinks(html));
             Assert.Equal(Ns(start).ToString(), Query(link)["startNs"]);
             Assert.Equal(Ns(end).ToString(), Query(link)["endNs"]);
